@@ -1,5 +1,6 @@
-//! Packaged Linux helper. Only the fixed TUN command needs polkit.
+//! Packaged Linux helper. Only the fixed TUN commands require polkit.
 //! The GUI, profile storage, subscriptions and rule editor run as the user.
+mod access;
 mod profiles;
 #[allow(dead_code)]
 #[path = "../../src/routes.rs"]
@@ -20,18 +21,13 @@ fn rules(v: &Value) -> R<routes::Rules> {
     if rules.custom.len() > 256 || rules.json() != *v {
         return Err("Проверьте правила. Пути Windows нужно заменить путями Linux.");
     }
-    if rules.zap.enabled {
-        return Err(
-            "Компонент WinDivert доступен только в Windows. Отключите «Запрет» перед импортом.",
-        );
-    }
     Ok(rules)
 }
 
 fn run() -> R<Value> {
     let command = std::env::args().nth(1).ok_or("Не задана команда")?;
     let privileged = unsafe { libc::geteuid() == 0 };
-    if (command == "tun") != privileged {
+    if matches!(command.as_str(), "tun" | "access") != privileged {
         return Err("Используйте обычный сеанс для Panel и polkit для TUN");
     }
     let limit = if privileged {
@@ -51,7 +47,9 @@ fn run() -> R<Value> {
     let v: Value = serde_json::from_str(&line).map_err(|_| "Проверьте формат запроса")?;
     match command.as_str() {
         "fetch" => profiles::fetch(&v),
-        "tun" | "local" | "check" | "probes" => runtime::run(&command, &v),
+        "tun" | "local" | "check" | "access" | "check-access" | "probes" => {
+            runtime::run(&command, &v)
+        }
         _ => Err("Неизвестная команда"),
     }
 }
@@ -69,10 +67,10 @@ fn main() {
 mod tests {
     use super::*;
     #[test]
-    fn rejects_custom_outbounds_and_windows_drivers() {
+    fn accepts_service_policy_and_rejects_custom_outbounds() {
         let mut r = routes::Rules::default();
         r.zap.enabled = true;
-        assert!(rules(&r.json()).is_err());
+        assert_eq!(rules(&r.json()).unwrap(), r);
         let forbidden = json!({"type":"socks","tag":"tunnel","server":"127.0.0.1","server_port":80,"bind_interface":"lo"});
         assert!(profiles::outbound(&forbidden).is_err());
     }

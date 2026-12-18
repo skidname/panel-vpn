@@ -512,7 +512,14 @@ impl App {
             (0, "Обзор"),
             (1, "Серверы"),
             (2, "Статистика"),
-            (ZAPRET, "Запрет"),
+            (
+                ZAPRET,
+                if cfg!(feature = "arch-desktop") {
+                    "Доступ"
+                } else {
+                    "Запрет"
+                },
+            ),
         ] {
             let r = self.tab_rect(i);
             let col = if self.page == i {
@@ -1163,7 +1170,11 @@ impl App {
         }
         if self.standalone.as_mut().is_some_and(|s| !s.running()) {
             self.standalone.take();
-            let reason = "«Запрет» неожиданно остановился";
+            let reason = if cfg!(feature = "arch-desktop") {
+                "Прямой доступ остановлен"
+            } else {
+                "«Запрет» неожиданно остановился"
+            };
             self.record_error(reason);
             self.notify(reason);
             if self.hidden() {
@@ -1577,7 +1588,11 @@ impl App {
                 "Panel — Подключено"
             }
         } else if self.standalone.is_some() {
-            "Panel — «Запрет» без VPN"
+            if cfg!(feature = "arch-desktop") {
+                "Panel — прямой доступ без VPN"
+            } else {
+                "Panel — «Запрет» без VPN"
+            }
         } else {
             "Panel — Отключено"
         };

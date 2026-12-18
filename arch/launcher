@@ -46,7 +46,7 @@ class Session(socketserver.StreamRequestHandler):
                 result = subprocess.run([CORE, "fetch"], input=raw, capture_output=True, timeout=25)
                 if result.returncode == 0:
                     self.wfile.write(json.loads(result.stdout).encode())
-            elif command in ("local", "tun", "probes"):
+            elif command in ("local", "tun", "access", "probes"):
                 self.network(command, raw, data)
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
             return
@@ -56,7 +56,7 @@ class Session(socketserver.StreamRequestHandler):
             self.wfile.write(b'{"reason":"xray"}\n')
             return
         args = [CORE, command]
-        if command == "tun":
+        if command in ("tun", "access"):
             args[:0] = ["/usr/bin/pkexec", "--disable-internal-agent"]
         # Never pass the per-launch secret, profile or URL via a child command line.
         with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -91,7 +91,10 @@ class Session(socketserver.StreamRequestHandler):
                     worker.wait()
                 else:
                     code = worker.wait(timeout=6)
-                    self.wfile.write(b'{"reason":"auth"}\n' if code in (126,127) else b'{"reason":"start"}\n')
+                    reason = "auth" if code in (126, 127) else "start"
+                    if first and json.loads(first).get("error") == "Интерфейс panel0 уже используется":
+                        reason = "busy"
+                    self.wfile.write((json.dumps({"reason":reason}) + "\n").encode())
             finally:
                 worker.stdin.close()
                 self.request.shutdown(socket.SHUT_RDWR)

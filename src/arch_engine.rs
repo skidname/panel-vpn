@@ -19,10 +19,6 @@ include!("engine/monitor.rs");
 include!("engine/xray_kernel.rs");
 
 const FAIL: &str = "Не удалось связаться с Panel. Запустите panel-vpn из меню Arch.";
-const BLOCKED: &str = "«Запрет» с WinDivert доступен только в Windows";
-pub fn process_job() -> R<std::os::windows::io::OwnedHandle> {
-    Err(BLOCKED)
-}
 pub fn admin() -> bool {
     true
 } // TUN authorization is handled by polkit, never ShellExecute.
@@ -106,6 +102,7 @@ pub fn pid_path(pid: u32) -> R<String> {
 pub struct Core {
     pub port: u16,
     control: Controller,
+    access: bool,
     link: TcpStream,
     alive: Arc<AtomicBool>,
     kernel: Kernel,
@@ -126,7 +123,7 @@ impl Core {
         self.alive.load(Ordering::Acquire)
     }
     pub fn zap_running(&self) -> bool {
-        false
+        self.access
     }
     pub fn zap_lost(&mut self) -> bool {
         false
@@ -172,9 +169,10 @@ impl Core {
         };
         if info["ready"] != true {
             return Err(match info["reason"].as_str() {
-                Some("auth") => "Для TUN запустите агент polkit и подтвердите запрос",
+                Some("auth") => "Запустите агент polkit и подтвердите запрос",
                 Some("xray") => "Установите Xray или выберите sing-box",
-                Some("policy") => BLOCKED,
+                Some("busy") => "Интерфейс panel0 уже используется",
+                _ if req["cmd"] == "access" => "Проверьте доступность TUN, nftables и sing-box",
                 _ => "Проверьте профиль, sing-box и доступность TUN",
             });
         }
@@ -198,12 +196,25 @@ impl Core {
             Self {
                 port: info["port"].as_u64().unwrap_or_default() as u16,
                 control,
+                access: info["access"] == true,
                 link,
                 alive,
                 kernel,
             },
             ports,
         ))
+    }
+    pub fn direct_access(settings: crate::zapret::Settings) -> R<Self> {
+        let (session, _) = Self::launch(
+            json!({"cmd":"access","access":settings.json()}),
+            Kernel::SingBox,
+            None,
+            &AtomicBool::new(false),
+        )?;
+        if !session.zap_running() {
+            return Err("Обновите пакет Panel целиком");
+        }
+        Ok(session)
     }
     pub fn probes(
         _: PathBuf,
@@ -234,9 +245,6 @@ impl Core {
         if mode == Mode::Proxy {
             return Err("Выберите VPN (TUN) или локальный прокси");
         }
-        if routes.zap.enabled {
-            return Err(BLOCKED);
-        }
         let kernel = kernel.effective(&profile["out"]);
         let (core, _) = Self::launch(
             json!({"cmd":if mode==Mode::Tun{"tun"}else{"local"},"routes":routes.json(),
@@ -245,6 +253,9 @@ impl Core {
             Some((journal.clone(), serial)),
             cancel,
         )?;
+        if mode == Mode::Tun && routes.zap.enabled && !core.zap_running() {
+            return Err("Не удалось включить прямой доступ");
+        }
         let tx2 = tx.clone();
         let stats = core.controller();
         thread::spawn(move || traffic(stats.port, stats.token, serial, tx2));

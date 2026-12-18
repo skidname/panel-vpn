@@ -124,9 +124,6 @@ fn decode(bytes: &[u8]) -> R<Rules> {
     let rules = Rules::from_json(&routes);
     // Reject unknown IDs, duplicate rules, missing fields, invalid modes and
     // extra settings rather than silently dropping a VPN exception.
-    if cfg!(feature = "arch-desktop") && rules.zap.enabled {
-        return Err("Перед экспортом в Windows отключите «Запрет»");
-    }
     if rules.json() != routes {
         return Err(INVALID);
     }

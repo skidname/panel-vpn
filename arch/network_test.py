@@ -56,11 +56,33 @@ threading.Thread(target=serve, args=(server,), daemon=True).start()
 base = {"only": False, "selected": [], "custom": [], "zapret": {
     "enabled": False, "discord": True, "youtube": True, "openai": True, "telegram": True}}
 data = {"out":{"type":"socks","tag":"tunnel","server":"127.0.0.1","server_port":server.getsockname()[1]}, "routes":base}
+access = dict(base["zapret"], enabled=True)
 if mode == "local":
+    for settings in [access, dict(access, discord=False), dict(access, youtube=False)]:
+        subprocess.run([CORE,"check-access"], input=json.dumps({"access":settings})+"\n",text=True,check=True)
+        paired = dict(data, routes=dict(base, zapret=settings, only=True, selected=["chrome"]))
+        subprocess.run([CORE,"check"], input=json.dumps(paired)+"\n",text=True,check=True)
     for selected, only in [([],False),(["chrome","telegram"],True),(["youtube"],False)]:
         check = dict(data, routes=dict(base, selected=selected, only=only))
         subprocess.run([CORE,"check"],input=json.dumps(check)+"\n",text=True,check=True)
 else:
+    # No subscription, no profile and no VPN upstream at all.
+    assert not os.path.exists("/sys/class/net/panel0")
+    with subprocess.Popen([CORE,"access"],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True) as p:
+        try:
+            p.stdin.write(json.dumps({"access":access})+"\n")
+            p.stdin.flush()
+            assert select.select([p.stdout],[],[],16)[0]
+            info = json.loads(p.stdout.readline())
+            assert info.get("ready") and info["access"] and info["port"] == 0
+            assert os.path.exists("/sys/class/net/panel0")
+        finally:
+            p.stdin.close()
+            p.wait(timeout=10)
+            assert p.returncode==0
+    assert not os.path.exists("/sys/class/net/panel0")
+    print("Standalone TUN launch and cleanup OK",flush=True)
+    data["routes"]["zapret"] = access
     data["routes"]["selected"] = ["telegram"]
     assert not os.path.exists("/sys/class/net/panel0")
 with subprocess.Popen([CORE, mode], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as p:
@@ -70,6 +92,7 @@ with subprocess.Popen([CORE, mode], stdin=subprocess.PIPE, stdout=subprocess.PIP
         assert select.select([p.stdout],[],[],16)[0]
         line = p.stdout.readline()
         assert json.loads(line).get("ready"), line
+        assert json.loads(line)["access"] == (mode == "tun")
         if mode == "tun":
             assert os.path.exists("/sys/class/net/panel0")
         with socket.create_connection(("127.0.0.1",10808) if mode=="local" else ("192.0.2.42",12345),timeout=5) as conn:

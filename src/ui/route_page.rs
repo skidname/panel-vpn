@@ -389,7 +389,11 @@ impl App {
         let helper = if !self.message().is_empty() {
             self.message()
         } else if self.editor.draft.zap.enabled && self.mode == Mode::Tun {
-            "Сначала применяются настройки вкладки «Запрет»."
+            if cfg!(feature = "arch-desktop") {
+                "Сначала применяются настройки вкладки «Доступ»."
+            } else {
+                "Сначала применяются настройки вкладки «Запрет»."
+            }
         } else if self.editor.draft.only && self.editor.draft.selected.is_empty() {
             "Выберите, что пойдёт через VPN. Остальное напрямую."
         } else if self.mode != Mode::Tun && self.editor.draft.only {
@@ -783,7 +787,11 @@ impl App {
         let n = self.editor.draft.selected.len();
         let text = if n == 0 && !self.editor.draft.only {
             if self.editor.draft.zap.enabled {
-                "С учётом «Запрета»"
+                if cfg!(feature = "arch-desktop") {
+                    "С учётом доступа"
+                } else {
+                    "С учётом «Запрета»"
+                }
             } else {
                 "Всё через VPN"
             }

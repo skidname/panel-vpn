@@ -15,6 +15,7 @@ mod tray;
 mod typeface;
 mod ui;
 mod updates;
+#[cfg_attr(feature = "arch-desktop", path = "arch_access.rs")]
 mod zapret;
 use paint::Canvas;
 use std::result::Result::Ok;
@@ -611,7 +612,11 @@ unsafe fn rules_dialog(hwnd: HWND, save: bool) {
         lpstrFilter: w!("Правила Panel (*.panel)\0*.panel\0"),
         lpstrDefExt: w!("panel"),
         lpstrTitle: if save {
-            w!("Экспорт маршрутов и настроек «Запрета»")
+            if cfg!(feature = "arch-desktop") {
+                w!("Экспорт маршрутов и прямого доступа")
+            } else {
+                w!("Экспорт маршрутов и настроек «Запрета»")
+            }
         } else {
             w!("Импорт правил Panel")
         },

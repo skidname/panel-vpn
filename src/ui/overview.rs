@@ -837,7 +837,7 @@ impl App {
             );
             c.text(
                 if cfg!(feature = "arch-desktop") {
-                    "Только для VPN (TUN)"
+                    "Для VPN и прямого доступа"
                 } else {
                     "Со следующего запуска"
                 },

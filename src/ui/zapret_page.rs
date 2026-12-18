@@ -5,6 +5,12 @@ use crate::{
     zapret,
 };
 
+const PICK_SERVICE: &str = if cfg!(feature = "arch-desktop") {
+    "Выберите Discord или YouTube"
+} else {
+    "Выберите Discord или YouTube для «Запрета»"
+};
+
 impl App {
     pub(super) fn zap_animating(&self) -> bool {
         self.page == ZAPRET
@@ -19,7 +25,7 @@ impl App {
             return;
         }
         if !self.rules.zap.valid() {
-            self.notify("Выберите Discord или YouTube для «Запрета»");
+            self.notify(PICK_SERVICE);
             return;
         }
         if !engine::admin() {
@@ -46,7 +52,7 @@ impl App {
         });
     }
     pub(super) fn zap_action(&mut self, act: Act) {
-        if cfg!(feature = "arch-desktop") || self.page != ZAPRET {
+        if self.page != ZAPRET {
             return;
         }
         self.notice.clear();
@@ -56,7 +62,7 @@ impl App {
                     return;
                 }
                 if !self.zap_draft.valid() {
-                    self.notify("Выберите Discord или YouTube для «Запрета»");
+                    self.notify(PICK_SERVICE);
                     return;
                 }
                 let old = self.rules.zap;
@@ -69,7 +75,11 @@ impl App {
             }
             Act::ZapManual if self.resume_standalone => {
                 self.resume_standalone = false;
-                self.notify("После отключения VPN «Запрет» не запустится");
+                self.notify(if cfg!(feature = "arch-desktop") {
+                    "Автозапуск после отключения VPN отменён"
+                } else {
+                    "После отключения VPN «Запрет» не запустится"
+                });
             }
             Act::ZapSwitch => {
                 self.zap_draft.enabled = !self.zap_draft.enabled;
@@ -84,7 +94,7 @@ impl App {
             Act::ZapSave => {
                 let draft = self.zap_draft;
                 if (draft.enabled || self.standalone.is_some()) && !draft.valid() {
-                    self.notify("Выберите Discord или YouTube для «Запрета»");
+                    self.notify(PICK_SERVICE);
                     return;
                 }
                 let old = self.rules.zap;
@@ -93,6 +103,7 @@ impl App {
                     && (old != draft
                         || (draft.enabled && !self.core.as_ref().is_some_and(Core::zap_running)));
                 // Do not tear down a working VPN for a known conflict.
+                #[cfg(not(feature = "arch-desktop"))]
                 if restart && draft.enabled {
                     let result = zapret::verify(&engine::core_path().with_file_name("zapret"))
                         .and_then(|_| {
@@ -153,40 +164,6 @@ impl App {
         let width = w - 2. * pad;
         let edge = w - pad;
         let top = self.responsive(83., 80.);
-        if cfg!(feature = "arch-desktop") {
-            c.text(
-                "Запрет",
-                Rect(pad, top, width, 38.),
-                self.responsive(22., 28.),
-                true,
-                c.ink,
-                0,
-            );
-            c.center(
-                "WinDivert работает только в Windows.",
-                Rect(pad, h / 2. - 44., width, 28.),
-                15.,
-                true,
-                c.ink,
-            );
-            c.center(
-                "Для разделения трафика откройте «Маршруты».",
-                Rect(pad, h / 2. - 15., width, 24.),
-                13.,
-                false,
-                c.muted,
-            );
-            self.button(
-                c,
-                Rect(w / 2. - 73., h / 2. + 28., 146., 36.),
-                Act::Routes,
-                "Маршруты",
-                true,
-                false,
-                13.,
-            );
-            return;
-        }
         let draft = self.zap_draft;
         let on = self.core.as_ref().is_some_and(Core::zap_running);
         let dirty = draft != self.rules.zap;
@@ -213,9 +190,20 @@ impl App {
             "Ждёт VPN"
         };
         c.text(
-            "Запрет",
+            if cfg!(feature = "arch-desktop") {
+                "Прямой доступ"
+            } else {
+                "Запрет"
+            },
             Rect(pad, top, width - 144., 38.),
-            self.responsive(22., 27.),
+            self.responsive(
+                if cfg!(feature = "arch-desktop") {
+                    19.
+                } else {
+                    22.
+                },
+                27.,
+            ),
             true,
             c.ink,
             0,
@@ -295,6 +283,8 @@ impl App {
             "Возобновится после отключения VPN"
         } else if self.active() {
             "Доступен после отключения VPN"
+        } else if cfg!(feature = "arch-desktop") {
+            "Локальный TUN без подписки"
         } else {
             "Подписка на сервер не нужна"
         };
@@ -392,7 +382,14 @@ impl App {
                 c.ink,
             );
             let names = if i < 2 {
-                ["Запрет", "VPN"]
+                [
+                    if cfg!(feature = "arch-desktop") {
+                        "Прямой"
+                    } else {
+                        "Запрет"
+                    },
+                    "VPN",
+                ]
             } else {
                 ["VPN", "Авто"]
             };
@@ -417,6 +414,15 @@ impl App {
                 .last()
                 .unwrap_or(message.len());
             (&message[..at], message[at..].trim_start())
+        } else if cfg!(feature = "arch-desktop") {
+            (
+                if manual {
+                    "Без VPN весь трафик идёт напрямую."
+                } else {
+                    "«Прямой» подключает сервис в обход VPN."
+                },
+                "Обработка HTTPS не затрагивает голосовой UDP.",
+            )
         } else {
             (
                 if manual {
@@ -459,7 +465,11 @@ impl App {
         } else if self.mode != Mode::Tun && draft.enabled && !manual {
             "Выберите VPN (TUN)"
         } else {
-            "Flowseal 2.0.0"
+            if cfg!(feature = "arch-desktop") {
+                "sing-box · TLS"
+            } else {
+                "Flowseal 2.0.0"
+            }
         };
         c.text(
             msg,

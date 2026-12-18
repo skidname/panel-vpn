@@ -101,7 +101,7 @@ impl App {
                     "Запускать от имени администратора"
                 }),
                 (if cfg!(feature = "arch-desktop") {
-                    "Права через polkit нужны только для туннеля"
+                    "VPN и прямой доступ используют polkit"
                 } else {
                     "Windows запросит права при запуске Panel"
                 }),
@@ -261,7 +261,7 @@ impl App {
         let end = h - 48.;
         c.rounded(Rect(x, y, width, 1.), 0., c.line);
         let title = if cfg!(feature = "arch-desktop") {
-            "Panel 1.7.2 β".to_owned()
+            "Panel 1.7.2 β2".to_owned()
         } else {
             format!("Panel {}", updates::VERSION)
         };

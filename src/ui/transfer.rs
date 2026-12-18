@@ -145,9 +145,17 @@ impl App {
         self.hits.push((back_rect, back));
         c.text(
             if preview {
-                "Заменит маршруты и настройки «Запрета»."
+                if cfg!(feature = "arch-desktop") {
+                    "Заменит маршруты и настройки доступа."
+                } else {
+                    "Заменит маршруты и настройки «Запрета»."
+                }
             } else {
-                "В файле только маршруты и настройки «Запрета»."
+                if cfg!(feature = "arch-desktop") {
+                    "В файле только маршруты и настройки доступа."
+                } else {
+                    "В файле только маршруты и настройки «Запрета»."
+                }
             },
             Rect(pad, mid + 21., width, 24.),
             13.,
@@ -279,7 +287,11 @@ impl App {
             c.rounded(Rect(pad, z, width, 1.), 0., c.line);
         }
         c.text(
-            "Запускать «Запрет» вместе с VPN",
+            if cfg!(feature = "arch-desktop") {
+                "Прямой доступ вместе с VPN"
+            } else {
+                "Запускать «Запрет» вместе с VPN"
+            },
             Rect(right_x, z + 6., right_width - 55., 29.),
             14.,
             true,
@@ -313,7 +325,13 @@ impl App {
                 logos.draw(c, id, x + 12., cy, 11.);
             }
             let dest = match (i < 2, r.zap.selected[i]) {
-                (true, true) => "Запрет",
+                (true, true) => {
+                    if cfg!(feature = "arch-desktop") {
+                        "Прямой"
+                    } else {
+                        "Запрет"
+                    }
+                }
                 (false, false) => "Авто",
                 _ => "VPN",
             };

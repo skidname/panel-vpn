@@ -104,9 +104,29 @@ pub fn configuration_for_test() -> Value {
     )
 }
 
+// Serialize the short teardown/startup overlap when switching between
+// standalone and paired operation. The kernel releases this lock on exit.
+fn session_lock() -> R<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    let f = std::fs::File::open("/proc/self/exe").map_err(|_| START)?;
+    for _ in 0..75 {
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(f);
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+    Err("Интерфейс panel0 уже используется")
+}
+
 pub fn run(action: &str, v: &Value) -> R<Value> {
     let tun = matches!(action, "tun" | "check");
-    if action == "tun" && std::path::Path::new("/sys/class/net/panel0").exists() {
+    let standalone = matches!(action, "access" | "check-access");
+    let _session = if matches!(action, "tun" | "access") {
+        Some(session_lock()?)
+    } else {
+        None
+    };
+    if _session.is_some() && std::path::Path::new("/sys/class/net/panel0").exists() {
         return Err("Интерфейс panel0 уже используется");
     }
     let socket = listen()?;
@@ -123,7 +143,15 @@ pub fn run(action: &str, v: &Value) -> R<Value> {
         Ok(port)
     };
     let mut port = 10808;
-    let mut cfg = if action == "probes" {
+    let mut paired = false;
+    let mut cfg = if standalone {
+        port = 0;
+        crate::access::standalone(
+            crate::access::selected(&v["access"])?,
+            ctrl.port,
+            &ctrl.token,
+        )
+    } else if action == "probes" {
         let list = v["profiles"]
             .as_array()
             .filter(|l| (1..=6).contains(&l.len()))
@@ -159,17 +187,21 @@ pub fn run(action: &str, v: &Value) -> R<Value> {
         cfg["inbounds"][0]["interface_name"] = json!("panel0");
         let policy = rules(&v["routes"])?;
         policy.apply(&mut cfg);
-        if policy.selected.is_empty() {
+        paired = policy.zap.enabled;
+        if policy.selected.is_empty() && !paired {
             full_tun_guard(&mut cfg);
         } else {
             split_guard(&mut cfg, direct_ipv4_only());
+            if paired {
+                crate::access::apply(&mut cfg, policy.zap);
+            }
         }
     }
     if tun && v["locate"] == true {
         port = reserve()?;
         add_trace_route(&mut cfg, port, "tunnel");
     }
-    if action == "check" {
+    if matches!(action, "check" | "check-access") {
         let mut p = Process::spawn(SING, &["check", "-c", "stdin"], &cfg)?;
         if !p.0.wait().map_err(|_| START)?.success() {
             return Err(START);
@@ -185,7 +217,7 @@ pub fn run(action: &str, v: &Value) -> R<Value> {
         return Ok(json!({"stopped":true}));
     }
     let mut sidecar = None;
-    if v["xray"] == true {
+    if !standalone && v["xray"] == true {
         let (xray, ports) = bridge(&mut cfg, tun)?;
         let addr = ports
             .first()
@@ -209,7 +241,7 @@ pub fn run(action: &str, v: &Value) -> R<Value> {
     let start = Instant::now();
     loop {
         if !child.running() {
-            return Err(if tun {
+            return Err(if tun || standalone {
                 "Не удалось запустить TUN. Проверьте /dev/net/tun, nftables и профиль."
             } else {
                 "Проверьте профиль и доступность порта 10808."
@@ -227,7 +259,7 @@ pub fn run(action: &str, v: &Value) -> R<Value> {
     }
     println!(
         "{}",
-        json!({"ready":true,"token":ctrl.token,"ctrl":ctrl.port,"port":port,"ports":ports})
+        json!({"ready":true,"access":paired||standalone,"token":ctrl.token,"ctrl":ctrl.port,"port":port,"ports":ports})
     );
     while rx.recv_timeout(Duration::from_millis(200)).is_err() {
         if !child.running() || sidecar.as_mut().is_some_and(|p| !p.running()) {

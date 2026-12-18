@@ -13,6 +13,9 @@ click() {
 }
 snap() { magick import -window "$win" "page-$1.png"; }
 snap 0
+click 410 32
+snap access
+click 50 32
 click 152 33
 snap 1
 test "$(sha256sum < page-0.png)" != "$(sha256sum < page-1.png)"
