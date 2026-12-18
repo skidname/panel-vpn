@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod chrome;
 mod console;
 mod country;
 mod earth;
@@ -6,14 +7,18 @@ mod engine;
 mod journal;
 mod paint;
 mod profiles;
+mod transition;
+mod tray;
 mod typeface;
 mod ui;
+mod updates;
 use paint::Canvas;
 use std::result::Result::Ok;
 use std::{
     cell::RefCell,
     mem::{size_of, zeroed},
     ptr::{null, null_mut},
+    time::{Duration, Instant},
 };
 use ui::{Act, App};
 use windows_sys::{
@@ -45,7 +50,7 @@ unsafe fn work_area() -> RECT {
     SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut rect as *mut RECT).cast(), 0);
     rect
 }
-unsafe fn fit(a: &mut App) {
+unsafe fn target_rect(a: &mut App) -> RECT {
     let rect = work_area();
     let (w, h) = a.size();
     let dw = rect.right - rect.left;
@@ -65,15 +70,30 @@ unsafe fn fit(a: &mut App) {
     } else {
         (rect.left + (dw - w) / 2, rect.top + (dh - h) / 2)
     };
+    let left = x.clamp(rect.left, (rect.right - w).max(rect.left));
+    let top = y.clamp(rect.top, (rect.bottom - h).max(rect.top));
+    RECT {
+        left,
+        top,
+        right: left + w,
+        bottom: top + h,
+    }
+}
+unsafe fn apply_bounds(hwnd: HWND, r: RECT) {
     SetWindowPos(
-        a.hwnd,
+        hwnd,
         null_mut(),
-        x.max(rect.left).min(rect.right - w),
-        y.max(rect.top).min(rect.bottom - h),
-        w,
-        h,
-        SWP_NOZORDER | SWP_NOACTIVATE,
+        r.left,
+        r.top,
+        r.right - r.left,
+        r.bottom - r.top,
+        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
     );
+}
+unsafe fn fit(a: &mut App) {
+    let r = target_rect(a);
+    apply_bounds(a.hwnd, r);
+    a.update_tooltips();
 }
 struct BackBuffer {
     dc: HDC,
@@ -83,13 +103,16 @@ struct BackBuffer {
 }
 impl BackBuffer {
     unsafe fn new(target: HDC, size: (i32, i32)) -> Option<Self> {
-        let dc = CreateCompatibleDC(target);
-        if dc.is_null() {
+        Self::from_bitmap(target, size, CreateCompatibleBitmap(target, size.0, size.1))
+    }
+
+    unsafe fn from_bitmap(target: HDC, size: (i32, i32), bitmap: HBITMAP) -> Option<Self> {
+        if bitmap.is_null() {
             return None;
         }
-        let bitmap = CreateCompatibleBitmap(target, size.0, size.1);
-        if bitmap.is_null() {
-            DeleteDC(dc);
+        let dc = CreateCompatibleDC(target);
+        if dc.is_null() {
+            DeleteObject(bitmap);
             return None;
         }
         let old = SelectObject(dc, bitmap);
@@ -114,7 +137,8 @@ impl Drop for BackBuffer {
 unsafe fn render(a: &mut App, dc: HDC, area: RECT) {
     let (w, h) = a.size();
     let size = ((w * a.scale).round() as i32, (h * a.scale).round() as i32);
-    if a.buffer.as_ref().is_none_or(|b| b.size != size) {
+    let fresh = a.buffer.as_ref().is_none_or(|b| b.size != size);
+    if fresh {
         a.buffer = BackBuffer::new(dc, size);
     }
     let Some(mem) = a.buffer.as_ref().map(|b| b.dc) else {
@@ -122,13 +146,24 @@ unsafe fn render(a: &mut App, dc: HDC, area: RECT) {
     };
     {
         let c = Canvas::new(mem, a.dark, a.scale);
-        if !a.hits.is_empty() && area.bottom <= (70. * a.scale).ceil() as i32 {
+        if !fresh
+            && !a.in_transition()
+            && !a.hits.is_empty()
+            && area.bottom <= (70. * a.scale).ceil() as i32
+        {
             c.rounded(paint::Rect(-1., -1., w + 2., 73.), 0., c.bg);
             a.header(&c, false);
+        } else if let Some(r) = a
+            .progress_region()
+            .filter(|r| !a.hits.is_empty() && EqualRect(&area, &physical_rect(*r, a.scale)) != 0)
+        {
+            c.rounded(r, 0., c.bg);
+            a.status_only(&c);
         } else {
             a.draw(&c);
         }
     }
+    transition::compose(a);
     BitBlt(
         dc,
         area.left,
@@ -140,82 +175,133 @@ unsafe fn render(a: &mut App, dc: HDC, area: RECT) {
         area.top,
         SRCCOPY,
     );
+    // The EDIT paints independently. Reveal it only after its parent surface
+    // and the search field background have been copied to the real window.
+    a.reveal_edit();
 }
 
-// A waitable timer wakes the message loop only during transitions. Input and
-// window messages can still interrupt the wait between animation frames.
+// Match the monitor's refresh interval and keep deadlines independent of render time.
 struct Frames {
     timer: HANDLE,
-    running: bool,
+    next: Option<Instant>,
+    period: Duration,
+    monitor: HMONITOR,
 }
 impl Frames {
     unsafe fn new() -> Self {
-        let timer = CreateWaitableTimerExW(
-            null(),
-            null(),
-            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-            TIMER_ALL_ACCESS,
-        );
         Self {
-            timer,
-            running: false,
+            timer: CreateWaitableTimerExW(
+                null(),
+                null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            ),
+            next: None,
+            period: Duration::from_secs_f64(1. / 60.),
+            monitor: null_mut(),
+        }
+    }
+    unsafe fn begin(&mut self, hwnd: HWND) {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if self.monitor != monitor {
+            self.monitor = monitor;
+            self.period = Duration::from_secs_f64(1. / 60.);
+            let mut info: MONITORINFOEXW = zeroed();
+            info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+            let mut mode: DEVMODEW = zeroed();
+            mode.dmSize = size_of::<DEVMODEW>() as u16;
+            if GetMonitorInfoW(monitor, &mut info.monitorInfo) != 0
+                && EnumDisplaySettingsW(info.szDevice.as_ptr(), ENUM_CURRENT_SETTINGS, &mut mode)
+                    != 0
+                && mode.dmDisplayFrequency >= 24
+            {
+                self.period = Duration::from_secs_f64(1. / mode.dmDisplayFrequency.min(500) as f64);
+            }
+        }
+        self.schedule(Instant::now() + self.period);
+    }
+    unsafe fn schedule(&mut self, deadline: Instant) {
+        self.next = Some(deadline);
+        let due = -((deadline
+            .saturating_duration_since(Instant::now())
+            .as_nanos()
+            / 100)
+            .max(1) as i64);
+        if !self.timer.is_null() && SetWaitableTimer(self.timer, &due, 0, None, null(), 0) == 0 {
+            CloseHandle(self.timer);
+            self.timer = null_mut();
         }
     }
     unsafe fn next_message(&mut self, hwnd: HWND, msg: &mut MSG) -> bool {
         loop {
-            let animate = STATE.with(|s| s.borrow().as_ref().is_some_and(App::animating))
-                && IsIconic(hwnd) == 0;
-            if !animate && !self.running {
+            let animate = STATE.with(|s| s.borrow().as_ref().is_some_and(App::animating));
+            let hidden = IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0;
+            if hidden || (!animate && self.next.is_none()) {
+                self.next = None;
                 return GetMessageW(msg, null_mut(), 0, 0) > 0;
             }
-            if !self.running {
-                if !self.timer.is_null()
-                    && SetWaitableTimer(self.timer, &-80000, 8, None, null(), 0) == 0
-                {
-                    CloseHandle(self.timer);
-                    self.timer = null_mut();
-                }
-                self.running = true;
+            if self.next.is_none() {
+                self.begin(hwnd);
             }
-            let count = u32::from(!self.timer.is_null());
+            let next = self.next.unwrap();
+            let now = Instant::now();
+            if now >= next || !animate {
+                if !transition::advance(hwnd) {
+                    let area = STATE.with(|s| {
+                        s.borrow().as_ref().and_then(|a| {
+                            a.progress_region()
+                                .map(|r| physical_rect(r, a.scale))
+                                .or_else(|| header_area(a))
+                        })
+                    });
+                    InvalidateRect(hwnd, area.as_ref().map_or(null(), std::ptr::from_ref), 0);
+                    UpdateWindow(hwnd);
+                }
+                if animate {
+                    // A missed deadline must not cost another full refresh interval.
+                    self.schedule((next + self.period).max(Instant::now()));
+                } else {
+                    self.next = None;
+                }
+                if PeekMessageW(msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    return msg.message != WM_QUIT;
+                }
+                continue;
+            }
             if PeekMessageW(msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
                 return msg.message != WM_QUIT;
             }
-            let wake = MsgWaitForMultipleObjectsEx(
+            let count = u32::from(!self.timer.is_null());
+            let timeout = (next - now).as_millis() as u32 + 1;
+            MsgWaitForMultipleObjectsEx(
                 count,
                 &self.timer,
-                if count == 0 { 10 } else { 40 },
+                timeout,
                 QS_ALLINPUT,
                 MWMO_INPUTAVAILABLE,
             );
-            if wake == WAIT_OBJECT_0 + count {
-                continue;
-            }
-            // Paint the final position, even if the last tick overshot the duration.
-            let (done, header) = STATE.with(|s| {
-                let state = s.borrow();
-                let a = state.as_ref().unwrap();
-                let header = a.header_only().then_some(RECT {
-                    left: 0,
-                    top: 0,
-                    right: (a.size().0 * a.scale).ceil() as i32,
-                    bottom: (70. * a.scale).ceil() as i32,
-                });
-                (!a.animating(), header)
-            });
-            let hidden = IsIconic(hwnd) != 0;
-            if done || hidden {
-                if count != 0 {
-                    CancelWaitableTimer(self.timer);
-                }
-                self.running = false;
-            }
-            if !hidden {
-                InvalidateRect(hwnd, header.as_ref().map_or(null(), std::ptr::from_ref), 0);
-                UpdateWindow(hwnd);
-            }
         }
     }
+}
+fn physical_rect(r: paint::Rect, scale: f32) -> RECT {
+    RECT {
+        left: (r.0 * scale).floor() as i32,
+        top: (r.1 * scale).floor() as i32,
+        right: ((r.0 + r.2) * scale).ceil() as i32,
+        bottom: ((r.1 + r.3) * scale).ceil() as i32,
+    }
+}
+fn header_area(a: &App) -> Option<RECT> {
+    a.header_only().then_some(RECT {
+        left: 0,
+        top: 0,
+        right: (a.size().0 * a.scale).ceil() as i32,
+        bottom: (70. * a.scale).floor() as i32,
+    })
+}
+unsafe fn redraw_hover(a: &App) {
+    let area = header_area(a);
+    InvalidateRect(a.hwnd, area.as_ref().map_or(null(), std::ptr::from_ref), 0);
 }
 impl Drop for Frames {
     fn drop(&mut self) {
@@ -232,7 +318,41 @@ fn pt(l: LPARAM, s: f32) -> (f32, f32) {
 unsafe fn redraw(hwnd: HWND) {
     InvalidateRect(hwnd, null(), 0);
 }
+fn restore_window(hwnd: HWND) {
+    unsafe {
+        ShowWindow(hwnd, SW_RESTORE);
+        SetForegroundWindow(hwnd);
+        redraw(hwnd);
+    }
+}
 // Windows uses the system gray for a native cue even on our dark edit background.
+// EDIT requests colours synchronously, including while App is mutably borrowed
+// during layout, keyboard focus changes and native text entry.
+const EDIT_DARK: isize = 1;
+const EDIT_SEARCH: isize = 2;
+const EDIT_SHORT: isize = 4;
+const EDIT_OWNED: isize = 8;
+unsafe fn style_edit(a: &App) {
+    let mut flags = EDIT_OWNED;
+    if a.dark {
+        flags |= EDIT_DARK;
+    }
+    if a.searching() {
+        flags |= EDIT_SEARCH;
+    }
+    if a.small || a.picker {
+        flags |= EDIT_SHORT;
+    }
+    SetWindowLongPtrW(a.edit, GWLP_USERDATA, flags);
+}
+unsafe fn edit_colors(dc: HDC, flags: isize) -> HBRUSH {
+    let dark = flags & EDIT_DARK != 0;
+    let bg = if dark { 0x1c1c1c } else { 0xf6f6f6 };
+    SetTextColor(dc, if dark { 0xfafafa } else { 0x101010 });
+    SetBkColor(dc, bg);
+    SetDCBrushColor(dc, bg);
+    GetStockObject(DC_BRUSH)
+}
 unsafe extern "system" fn edit_proc(
     hwnd: HWND,
     m: u32,
@@ -241,19 +361,32 @@ unsafe extern "system" fn edit_proc(
     _: usize,
     _: usize,
 ) -> LRESULT {
+    let flags = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    let managed = flags & EDIT_OWNED != 0;
+    if managed && matches!(m, WM_SETFOCUS | WM_KILLFOCUS) {
+        let result = DefSubclassProc(hwnd, m, wp, lp);
+        InvalidateRect(hwnd, null(), 0);
+        return result;
+    }
+    if managed && m == WM_ERASEBKGND {
+        let mut r = zeroed();
+        GetClientRect(hwnd, &mut r);
+        FillRect(wp as HDC, &r, edit_colors(wp as HDC, flags));
+        return 1;
+    }
     if matches!(m, WM_PAINT | WM_PRINTCLIENT) && GetWindowTextLengthW(hwnd) == 0 {
-        let dark_search = STATE
-            .with(|s| {
-                let state = s.try_borrow().ok()?;
-                let a = state.as_ref()?;
-                (a.edit == hwnd && a.page == 1 && a.dark).then_some((
-                    a.brush,
-                    a.font,
-                    ui::search_hint(a.small),
-                ))
+        let hint_data = if managed {
+            (flags & EDIT_SEARCH != 0 && GetFocus() != hwnd).then(|| {
+                (
+                    null_mut(),
+                    SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT,
+                    ui::search_hint(flags & EDIT_SHORT != 0),
+                )
             })
-            .or_else(|| console::dark_hint(hwnd));
-        if let Some((brush, font, hint)) = dark_search {
+        } else {
+            console::dark_hint(hwnd)
+        };
+        if let Some((brush, font, hint)) = hint_data {
             let mut ps = zeroed();
             let dc = if m == WM_PAINT {
                 BeginPaint(hwnd, &mut ps)
@@ -263,11 +396,26 @@ unsafe extern "system" fn edit_proc(
             if !dc.is_null() {
                 let mut rect = zeroed();
                 GetClientRect(hwnd, &mut rect);
-                FillRect(dc, &rect, brush);
+                FillRect(
+                    dc,
+                    &rect,
+                    if managed {
+                        edit_colors(dc, flags)
+                    } else {
+                        brush
+                    },
+                );
                 let save = SaveDC(dc);
                 SelectObject(dc, font);
                 SetBkMode(dc, TRANSPARENT as i32);
-                SetTextColor(dc, 0xaaaaaa);
+                SetTextColor(
+                    dc,
+                    if managed && flags & EDIT_DARK == 0 {
+                        0x666666
+                    } else {
+                        0xaaaaaa
+                    },
+                );
                 rect.left += 2;
                 DrawTextW(
                     dc,
@@ -287,6 +435,24 @@ unsafe extern "system" fn edit_proc(
     DefSubclassProc(hwnd, m, wp, lp)
 }
 unsafe extern "system" fn wnd(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if m == WM_CTLCOLOREDIT {
+        let flags = GetWindowLongPtrW(lp as HWND, GWLP_USERDATA);
+        return edit_colors(wp as HDC, flags) as isize;
+    }
+    if m == tray::MESSAGE {
+        let state = STATE.with(|s| s.try_borrow().ok()?.as_ref()?.tray_menu());
+        if let Some(cmd) = state.and_then(|menu| tray::command(hwnd, wp, lp, menu)) {
+            STATE.with(|s| {
+                if let Ok(mut state) = s.try_borrow_mut() {
+                    if let Some(a) = state.as_mut() {
+                        a.tray_command(cmd);
+                    }
+                }
+            });
+            redraw(hwnd);
+        }
+        return 0;
+    }
     if m == WM_ERASEBKGND {
         return 1;
     }
@@ -301,22 +467,19 @@ unsafe extern "system" fn wnd(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRE
             WM_PAINT => {
                 let mut ps: PAINTSTRUCT = zeroed();
                 let dc = BeginPaint(hwnd, &mut ps);
-                if !dc.is_null() {
+                if !dc.is_null() && !a.resizing() {
                     render(a, dc, ps.rcPaint);
                 }
                 EndPaint(hwnd, &ps);
             }
             WM_TIMER | WM_ENGINE_EVENT => {
                 let changed = a.poll();
-                if IsIconic(hwnd) == 0 && (changed || wp == 2 && a.ticking()) {
+                if IsWindowVisible(hwnd) != 0
+                    && IsIconic(hwnd) == 0
+                    && (changed || wp == 2 && a.ticking())
+                {
                     redraw(hwnd)
                 }
-            }
-            WM_CTLCOLOREDIT => {
-                let h = wp as HDC;
-                SetTextColor(h, if a.dark { 0xfafafa } else { 0x101010 });
-                SetBkColor(h, if a.dark { 0x1c1c1c } else { 0xf6f6f6 });
-                return Some(a.brush as isize);
             }
             WM_COMMAND if (wp >> 16) as u32 == EN_CHANGE => {
                 a.changed();
@@ -330,17 +493,25 @@ unsafe extern "system" fn wnd(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 };
                 ScreenToClient(hwnd, &mut p);
                 let (x, y) = (p.x as f32 / a.scale, p.y as f32 / a.scale);
-                if y < 71. && a.hit(x, y).is_none() {
+                if !a.resizing() && y < 71. && a.hit(x, y).is_none() {
                     return Some(HTCAPTION as isize);
                 }
                 return Some(HTCLIENT as isize);
             }
             WM_MOUSEMOVE => {
                 let (x, y) = pt(lp, a.scale);
+                if a.press == Some(Act::ScrollPicker) {
+                    if wp & 1 != 0 {
+                        a.drag_picker(y);
+                        redraw(hwnd);
+                        return Some(0);
+                    }
+                    a.press = None;
+                }
                 let next = a.hit(x, y);
                 if a.hover != next {
                     a.change_hover(next);
-                    redraw(hwnd)
+                    redraw_hover(a)
                 }
                 let mut t = TRACKMOUSEEVENT {
                     cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -356,13 +527,17 @@ unsafe extern "system" fn wnd(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRE
             }
             0x02A3 => {
                 a.change_hover(None);
-                redraw(hwnd)
+                redraw_hover(a)
             }
             WM_LBUTTONDOWN => {
                 let (x, y) = pt(lp, a.scale);
                 a.press = a.hit(x, y);
+                if a.press == Some(Act::ScrollPicker) {
+                    a.begin_picker_drag(y);
+                    redraw(hwnd);
+                }
                 SetCapture(hwnd);
-                redraw(hwnd);
+                redraw_hover(a);
             }
             WM_LBUTTONUP => {
                 ReleaseCapture();
@@ -380,18 +555,32 @@ unsafe extern "system" fn wnd(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 redraw(hwnd);
             }
             WM_CLOSE => {
-                if !a.can_close() {
+                if a.close_to_tray {
+                    if a.sync_tray(true) {
+                        console::close();
+                        ShowWindow(hwnd, SW_HIDE);
+                        a.change_hover(None);
+                    } else {
+                        redraw(hwnd);
+                    }
+                } else if !a.can_close() {
                     a.notify("Дождитесь завершения операции");
                     redraw(hwnd)
                 } else {
-                    DestroyWindow(hwnd);
+                    a.exit();
                 }
+            }
+            _ if m != 0 && m == a.tray.taskbar_created => {
+                a.sync_tray(true);
+                redraw(hwnd);
             }
             WM_QUERYENDSESSION => return Some(1),
             WM_ENDSESSION if wp != 0 => {
                 PostQuitMessage(0);
             }
             WM_DPICHANGED => {
+                a.resize = None;
+                a.transition = None;
                 fit(a);
                 a.update_edit();
                 redraw(hwnd)
@@ -402,15 +591,10 @@ unsafe extern "system" fn wnd(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRE
     });
     res.unwrap_or_else(|| DefWindowProcW(hwnd, m, wp, lp))
 }
-fn elevate(hwnd: HWND, connect: bool) -> profiles::R<()> {
+fn elevate(hwnd: HWND, arg: windows_sys::core::PCWSTR) -> profiles::R<()> {
     use std::os::windows::ffi::OsStrExt;
     let exe = std::env::current_exe().map_err(|_| "Не найден путь к Panel")?;
     let path: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
-    let arg = if connect {
-        w!("--resume-tun")
-    } else {
-        w!("--elevated")
-    };
     unsafe {
         let result = ShellExecuteW(hwnd, w!("runas"), path.as_ptr(), arg, null(), SW_SHOWNORMAL);
         if result as isize > 32 {
@@ -424,14 +608,15 @@ fn elevate(hwnd: HWND, connect: bool) -> profiles::R<()> {
 }
 unsafe fn run() {
     let arg = std::env::args_os().nth(1);
+    let reconnect = arg.as_deref() == Some(std::ffi::OsStr::new("--restart-connected"));
+    let restarting = reconnect || arg.as_deref() == Some(std::ffi::OsStr::new("--restart"));
     let resume = arg.as_deref() == Some(std::ffi::OsStr::new("--resume-tun"));
     let handoff = resume || arg.as_deref() == Some(std::ffi::OsStr::new("--elevated"));
-    // Only the elevated successor waits for the previous window to finish cleanup.
+    // An elevated successor or an explicit restart waits for the previous window to finish cleanup.
     let singleton = CreateMutexW(null(), 1, w!("Local\\LocalPanelSingle_3bc19c20"));
     if singleton.is_null()
         || (GetLastError() == ERROR_ALREADY_EXISTS
-            && !(handoff
-                && engine::admin()
+            && !((restarting || handoff && engine::admin())
                 && matches!(
                     WaitForSingleObject(singleton, 5000),
                     WAIT_OBJECT_0 | WAIT_ABANDONED
@@ -439,8 +624,7 @@ unsafe fn run() {
     {
         let h = FindWindowW(CLASS, null());
         if !h.is_null() {
-            ShowWindow(h, SW_RESTORE);
-            SetForegroundWindow(h);
+            restore_window(h);
         }
         if !singleton.is_null() {
             CloseHandle(singleton);
@@ -449,7 +633,12 @@ unsafe fn run() {
     }
     let mut a = App::new();
     if a.always_admin && !engine::admin() && !handoff {
-        match elevate(null_mut(), false) {
+        let next = if reconnect {
+            w!("--restart-connected")
+        } else {
+            w!("--elevated")
+        };
+        match elevate(null_mut(), next) {
             Ok(()) => {
                 ReleaseMutex(singleton);
                 CloseHandle(singleton);
@@ -509,6 +698,7 @@ unsafe fn run() {
         }
     }
     a.hwnd = hwnd;
+    a.tray.init(hwnd);
     let mut enabled = 1i32;
     SystemParametersInfoW(
         SPI_GETCLIENTAREAANIMATION,
@@ -541,7 +731,10 @@ unsafe fn run() {
     DwmSetWindowAttribute(hwnd, 34, (&border as *const u32).cast(), 4);
     if resume && engine::admin() {
         a.resume_tun();
+    } else if reconnect {
+        a.connect();
     }
+    a.sync_tray(true);
     STATE.with(|s| *s.borrow_mut() = Some(a));
     ShowWindow(hwnd, SW_SHOWNORMAL);
     UpdateWindow(hwnd);
@@ -550,6 +743,22 @@ unsafe fn run() {
     let mut msg: MSG = zeroed();
     let mut frames = Frames::new();
     while frames.next_message(hwnd, &mut msg) {
+        if msg.message == WM_DISPLAYCHANGE {
+            frames.monitor = null_mut();
+        }
+        // Keep type-to-search while leaving the empty prompt visible on open.
+        if msg.message == WM_CHAR && msg.hwnd == hwnd && (msg.wParam >= 32 || msg.wParam == 22) {
+            let edit = STATE.with(|s| {
+                let mut state = s.borrow_mut();
+                let a = state.as_mut().filter(|a| a.searching())?;
+                a.focus_search();
+                Some(a.edit)
+            });
+            if let Some(edit) = edit {
+                SendMessageW(edit, WM_CHAR, msg.wParam, msg.lParam);
+                continue;
+            }
+        }
         if msg.message == WM_KEYDOWN && console::key(&msg) {
             continue;
         }
@@ -564,14 +773,17 @@ unsafe fn run() {
                 }
                 let action = match key {
                     0x4c if ctrl => Act::Console,
-                    VK_ESCAPE if a.choosing => Act::Dismiss,
+                    0xbc if ctrl => Act::Settings,
+                    0x51 if ctrl => Act::Exit,
+                    VK_ESCAPE if a.choosing || a.picker => Act::Dismiss,
                     VK_ESCAPE if a.page != 0 => Act::Cancel,
                     VK_ESCAPE => Act::Min,
                     VK_RETURN if a.page == 3 => Act::Submit,
                     VK_RETURN | VK_SPACE if a.choosing => Act::Dismiss,
-                    VK_RETURN | VK_SPACE if a.page == 0 => Act::Main,
-                    VK_NEXT if a.page == 1 => Act::Next,
-                    VK_PRIOR if a.page == 1 => Act::Prev,
+                    VK_RETURN if a.picker => a.picker_enter(),
+                    VK_RETURN | VK_SPACE if a.page == 0 && !a.picker => Act::Main,
+                    VK_NEXT if a.searching() => Act::Next,
+                    VK_PRIOR if a.searching() => Act::Prev,
                     0x4b if ctrl => Act::Tab(1),
                     0x49 if ctrl => Act::Import,
                     0x31..=0x33 if ctrl => Act::Tab((key - 0x31) as usize),
@@ -636,9 +848,11 @@ mod tests {
     #[test]
     fn timer_width() {
         for scale in [1., 1.25, 1.5, 2.] {
-            let width = |s| typeface::measure(s, 1, scale * 85.);
-            assert_eq!(width("00:00:00"), width("11:11:11"));
-            assert!(width("23:59:59") < 440. * scale);
+            for size in [52., 64.] {
+                let width = |s| typeface::measure(s, typeface::face(false, size), scale * size);
+                assert_eq!(width("00:00:00"), width("11:11:11"));
+                assert!(width("23:59:59") < 300. * scale);
+            }
         }
     }
     #[test]

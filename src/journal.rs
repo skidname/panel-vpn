@@ -17,6 +17,7 @@ pub struct Entry {
     pub host: String,
     pub port: Option<u16>,
     pub network: &'static str,
+    pub family: &'static str,
     pub status: &'static str,
     pub detail: &'static str,
     pub error: bool,
@@ -159,7 +160,14 @@ fn cause(message: &str) -> (&'static str, &'static str) {
             "Соединение сброшено",
             "Удалённая сторона разорвала соединение до окончания передачи данных.",
         )
-    } else if has(&["eof", "broken pipe", "closed by peer"]) {
+    } else if has(&[
+        "eof",
+        "broken pipe",
+        "closed by peer",
+        "err_connection_closed",
+        "connection closed",
+        "connection has been closed",
+    ]) {
         (
             "Обрыв соединения",
             "Соединение прервалось во время передачи данных.",
@@ -210,6 +218,11 @@ impl History {
             id: self.revision,
             connection,
             time: clock(),
+            family: match host.parse::<IpAddr>() {
+                Ok(IpAddr::V4(_)) => "IPv4",
+                Ok(IpAddr::V6(_)) => "IPv6",
+                Err(_) => "",
+            },
             host,
             port,
             network,
@@ -401,6 +414,7 @@ mod tests {
         let rows = log.snapshot(&mut 0).unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1].host, "chat.example.org");
+        assert_eq!(rows[1].family, "IPv4");
         assert_eq!(rows[1].status, "Тайм-аут");
         assert!(rows[1].error && !rows[0].error);
         assert_eq!(rows[0].status, "Запрос");
@@ -439,6 +453,8 @@ mod tests {
         assert_eq!(rows[0].host, "www.example.com");
         assert_eq!(rows[1].network, "UDP");
         assert_eq!(rows[1].host, "2001:db8::1");
+        assert_eq!(rows[1].family, "IPv6");
+        assert_eq!(cause("net::ERR_CONNECTION_CLOSED").0, "Обрыв соединения");
         assert!(!format!("{rows:?}").contains("secret"));
     }
 

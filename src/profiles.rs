@@ -32,7 +32,11 @@ const HTTP: &str = "Не удалось загрузить подписку по
 const LIMIT: usize = 4 * 1024 * 1024;
 #[cfg(test)]
 pub fn dir() -> PathBuf {
-    std::env::temp_dir().join(format!("panel-test-{}", std::process::id()))
+    std::env::temp_dir().join(format!(
+        "panel-test-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ))
 }
 fn storage_path(value: &str) -> Option<PathBuf> {
     let value = value.trim_start_matches('\u{feff}').trim();
@@ -161,7 +165,7 @@ impl Drop for Http {
         }
     }
 }
-fn get_sub(u: &Url) -> R<String> {
+pub(crate) fn get_https(u: &Url, limit: usize) -> R<String> {
     if u.scheme() != "https" || !u.username().is_empty() || u.password().is_some() {
         return Err("Для подписки нужна ссылка HTTPS");
     }
@@ -239,7 +243,7 @@ fn get_sub(u: &Url) -> R<String> {
             if n == 0 {
                 break;
             }
-            if data.len() + n as usize > LIMIT {
+            if data.len() + n as usize > limit {
                 return Err("Подписка больше 4 МиБ");
             }
             data.extend_from_slice(&buf[..n as usize]);
@@ -620,7 +624,7 @@ pub fn import(text: &str) -> R<Value> {
     let body = if source.is_empty() {
         t
     } else {
-        fetched = Zeroizing::new(get_sub(&Url::parse(t).map_err(|_| PARSE)?)?);
+        fetched = Zeroizing::new(get_https(&Url::parse(t).map_err(|_| PARSE)?, LIMIT)?);
         &fetched
     };
     let (profiles, skipped) = parse_body(body)?;

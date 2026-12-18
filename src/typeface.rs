@@ -2,16 +2,14 @@ use ab_glyph::{point, Font, FontRef, GlyphId, ScaleFont};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
-type Face = FontRef<'static>;
-fn inter(index: usize) -> &'static Face {
-    static FAMILY: OnceLock<[Face; 3]> = OnceLock::new();
-    &FAMILY.get_or_init(|| {
-        [
-            FontRef::try_from_slice(include_bytes!("../fonts/Inter-Regular.ttf")).unwrap(),
-            FontRef::try_from_slice(include_bytes!("../fonts/Inter-Medium.ttf")).unwrap(),
-            FontRef::try_from_slice(include_bytes!("../fonts/Inter-SemiBold.ttf")).unwrap(),
-        ]
-    })[index]
+const FONTS: [&[u8]; 3] = [
+    include_bytes!("../fonts/Inter-Regular.ttf"),
+    include_bytes!("../fonts/Inter-Medium.ttf"),
+    include_bytes!("../fonts/Inter-SemiBold.ttf"),
+];
+fn inter(index: usize) -> &'static FontRef<'static> {
+    static FAMILY: OnceLock<[FontRef<'static>; 3]> = OnceLock::new();
+    &FAMILY.get_or_init(|| FONTS.map(|bytes| FontRef::try_from_slice(bytes).unwrap()))[index]
 }
 pub fn face(bold: bool, size: f32) -> usize {
     if bold && size < 60. {
@@ -22,52 +20,71 @@ pub fn face(bold: bool, size: f32) -> usize {
         1
     }
 }
-fn layout(s: &str, face: usize, size: f32, limit: f32) -> (Vec<(GlyphId, f32)>, f32) {
-    let font = inter(face);
-    let scaled = font.as_scaled(size * font.height_unscaled() / font.units_per_em().unwrap());
-    let mut line: Vec<(GlyphId, f32)> = Vec::new();
+// Shape before rasterizing so the font's kerning and alternate glyphs
+// participate in both text measurement and ellipsis placement.
+fn layout(s: &str, face: usize, size: f32, limit: f32) -> (Vec<(GlyphId, f32, f32)>, f32) {
+    use rustybuzz::{ttf_parser::Tag, Feature, UnicodeBuffer};
+    static SHAPERS: OnceLock<[rustybuzz::Face<'static>; 3]> = OnceLock::new();
+    let font = &SHAPERS
+        .get_or_init(|| FONTS.map(|bytes| rustybuzz::Face::from_slice(bytes, 0).unwrap()))[face];
+    let unit = size / font.units_per_em() as f32;
+    let timer =
+        s.len() >= 8 && s.contains(':') && s.bytes().all(|v| v.is_ascii_digit() || v == b':');
+    let feature = Feature::new(
+        Tag::from_bytes(if timer { b"tnum" } else { b"cv11" }),
+        1,
+        ..,
+    );
+    let mut buffer = UnicodeBuffer::new();
+    buffer.push_str(s);
+    let shaped = rustybuzz::shape(font, &[feature], buffer);
+    let mut line: Vec<(GlyphId, f32, f32)> = Vec::with_capacity(shaped.len());
     let mut x = 0.;
-    let fixed = s.len() >= 8
-        && s.as_bytes()
-            .iter()
-            .all(|c| c.is_ascii_digit() || *c == b':')
-        && s.contains(':');
-    let advance = scaled.h_advance(scaled.glyph_id('0'));
-    let mut last = None;
-    for ch in s.chars() {
-        let id = scaled.glyph_id(ch);
-        if id.0 == 0 {
+    let spacing = if timer { 0. } else { -0.015 * size };
+    for (info, pos) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
+        if info.glyph_id == 0 {
             continue;
         }
-        if let Some(prev) = last {
-            if !fixed {
-                x += scaled.kern(prev, id);
-            }
+        if !line.is_empty() && pos.x_advance != 0 {
+            x += spacing;
         }
-        let w = scaled.h_advance(id);
-        let step = if fixed && ch.is_ascii_digit() {
-            advance
-        } else {
-            w
-        };
-        if x + step > limit + 0.5 {
-            let end = scaled.glyph_id('…');
-            let ew = scaled.h_advance(end);
+        let advance = pos.x_advance as f32 * unit;
+        if x + advance > limit + 0.5 {
+            let end = inter(face).glyph_id('…');
+            let ew = inter(face).h_advance_unscaled(end) * unit;
             while x + ew > limit && !line.is_empty() {
                 x = line.pop().unwrap().1;
             }
-            line.push((end, x));
+            line.push((end, x, 0.));
             x += ew;
             break;
         }
-        line.push((id, x + (step - w) * 0.5));
-        x += step;
-        last = Some(id);
+        line.push((
+            GlyphId(info.glyph_id as u16),
+            x + pos.x_offset as f32 * unit,
+            -(pos.y_offset as f32) * unit,
+        ));
+        x += advance;
     }
     (line, x)
 }
 pub fn measure(s: &str, index: usize, px: f32) -> f32 {
-    layout(s, index, px, f32::INFINITY).1
+    // The same names and status labels are measured on every animation frame.
+    GLYPHS.with(|cache| {
+        let mut c = cache.borrow_mut();
+        let key = (s.to_owned(), index, px.to_bits());
+        if let Some(&width) = c.widths.get(&key) {
+            return width;
+        }
+        let width = layout(s, index, px, f32::INFINITY).1;
+        if c.widths.len() >= 256 {
+            c.widths.clear();
+        }
+        if s.len() <= 512 {
+            c.widths.insert(key, width);
+        }
+        width
+    })
 }
 pub struct Mask {
     pub width: usize,
@@ -82,8 +99,8 @@ fn raster(s: &str, index: usize, px: f32, limit: f32) -> Mask {
     let height = (scaled.height() + 4.).ceil() as usize;
     let baseline = (height as f32 * 0.5 + (scaled.ascent() + scaled.descent()) * 0.5).round();
     let mut pixels = vec![0u8; width * height];
-    for (id, x) in line {
-        let glyph = id.with_scale_and_position(scaled.scale(), point(x + 2., baseline));
+    for (id, x, dy) in line {
+        let glyph = id.with_scale_and_position(scaled.scale(), point(x + 2., baseline + dy));
         if let Some(outline) = font.outline_glyph(glyph) {
             let bounds = outline.px_bounds();
             outline.draw(|col, row, opacity| {
@@ -104,6 +121,7 @@ fn raster(s: &str, index: usize, px: f32, limit: f32) -> Mask {
 }
 #[derive(Default)]
 struct Cache {
+    widths: HashMap<(String, usize, u32), f32>,
     items: HashMap<(String, usize, u32, u32), Mask>,
     bytes: usize,
 }

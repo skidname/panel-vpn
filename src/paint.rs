@@ -28,8 +28,9 @@ impl Flags {
         }
     }
     pub fn draw(&self, c: &Canvas, tile: usize, x: f32, y: f32, radius: f32) {
-        let sx = (tile % 16 * 80 + 4) as f32;
-        let sy = (tile / 16 * 80 + 4) as f32;
+        let sx = (tile % 16 * 80 + 8) as f32;
+        let sy = (tile / 16 * 80 + 8) as f32;
+        let radius = radius.min(10.);
         unsafe {
             let mut state = 0;
             GdipSaveGraphics(c.g, &mut state);
@@ -44,8 +45,8 @@ impl Flags {
                 radius * 2.,
                 sx,
                 sy,
-                72.,
-                72.,
+                64.,
+                64.,
                 UnitPixel,
                 std::ptr::null(),
                 0,
@@ -170,6 +171,14 @@ fn map_opacity(x: f32, y: f32) -> f32 {
         * ((y - 18.) / 90.).clamp(0., 1.)
         * ((423. - y) / 90.).clamp(0., 1.)
 }
+#[derive(Clone, Copy)]
+pub struct MenuBand {
+    pub mid: f32,
+    pub height: f32,
+    pub reach: f32,
+    pub alpha: f32,
+}
+
 pub struct Canvas {
     pub g: *mut GpGraphics,
     pub bg: u32,
@@ -191,6 +200,16 @@ impl Canvas {
     pub unsafe fn new(dc: HDC, dark: bool, scale: f32) -> Self {
         let mut g = null_mut();
         GdipCreateFromHDC(dc, &mut g);
+        Self::setup(g, dark, scale)
+    }
+    pub unsafe fn from_image(image: *mut GpBitmap, dark: bool, scale: f32) -> Option<Self> {
+        let mut g = null_mut();
+        if GdipGetImageGraphicsContext(image.cast(), &mut g) != 0 {
+            return None;
+        }
+        Some(Self::setup(g, dark, scale))
+    }
+    unsafe fn setup(g: *mut GpGraphics, dark: bool, scale: f32) -> Self {
         GdipSetPageUnit(g, UnitPixel);
         GdipScaleWorldTransform(g, scale, scale, MatrixOrderPrepend);
         GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
@@ -228,7 +247,7 @@ impl Canvas {
             typeface::face(bold, size),
             size * scale,
             r.2 * scale,
-            |mask| unsafe {
+            |mask| {
                 let w = mask.width as i32;
                 let h = mask.height as i32;
                 let dx = match align {
@@ -238,17 +257,28 @@ impl Canvas {
                 };
                 let x = (r.0 * scale + dx).round() as i32;
                 let y = ((r.1 + r.3 * 0.5) * scale - h as f32 * 0.5).round() as i32;
-                let mut pixels = mask
-                    .pixels
-                    .iter()
-                    .map(|&v| {
-                        let a = v as u32;
-                        (a << 24) | (((c & 255) * a + 127) / 255) * 0x010101
-                    })
-                    .collect::<Vec<_>>();
-                self.blit(&mut pixels, x, y, w, h);
+                self.mask(&mask.pixels, w, h, x, y, c);
             },
         )
+    }
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+    pub fn mask(&self, alpha: &[u8], w: i32, h: i32, x: i32, y: i32, c: u32) {
+        if w <= 0 || h <= 0 || alpha.len() != w as usize * h as usize {
+            return;
+        }
+        let mut pixels = alpha
+            .iter()
+            .map(|&v| {
+                let a = (v as u32 * (c >> 24) + 127) / 255;
+                let channel = |shift: u32| (((c >> shift & 255) * a + 127) / 255) << shift;
+                (a << 24) | channel(16) | channel(8) | channel(0)
+            })
+            .collect::<Vec<_>>();
+        unsafe {
+            self.blit(&mut pixels, x, y, w, h);
+        }
     }
     unsafe fn blit(&self, pixels: &mut [u32], x: i32, y: i32, w: i32, h: i32) {
         let mut bitmap = null_mut();
@@ -289,6 +319,143 @@ impl Canvas {
     pub fn center(&self, s: &str, r: Rect, size: f32, bold: bool, c: u32) {
         self.text(s, r, size, bold, c, 1)
     }
+    // A single outline joins the raised tab to the page. The two bottom
+    // corners turn outwards, so there is no seam under the selected label.
+    pub fn tab_strip(&self, width: f32, bottom: f32, active: Option<Rect>) {
+        let bar = if self.bg < self.ink {
+            gray(8)
+        } else {
+            gray(242)
+        };
+        self.rounded(Rect(-1., -1., width + 2., bottom + 2.), 0., bar);
+        unsafe {
+            let mut path = null_mut();
+            GdipCreatePath(FillModeWinding, &mut path);
+            if let Some(Rect(x, y, w, h)) = active {
+                let r = (h * 0.30).min(13.);
+                let d = 2. * r;
+                GdipAddPathLine(path, -1., bottom, x - r, bottom);
+                GdipAddPathArc(path, x - d, bottom - d, d, d, 90., -90.);
+                GdipAddPathArc(path, x, y, d, d, 180., 90.);
+                GdipAddPathArc(path, x + w - d, y, d, d, 270., 90.);
+                GdipAddPathArc(path, x + w, bottom - d, d, d, 180., -90.);
+                GdipAddPathLine(path, x + w + r, bottom, width + 1., bottom);
+            } else {
+                GdipAddPathLine(path, -1., bottom, width + 1., bottom);
+            }
+            GdipAddPathLine(path, width + 1., bottom, width + 1., bottom + 4.);
+            GdipAddPathLine(path, width + 1., bottom + 4., -1., bottom + 4.);
+            let mut brush = null_mut();
+            GdipCreateSolidFill(self.bg, &mut brush);
+            GdipFillPath(self.g, brush.cast(), path);
+            GdipDeleteBrush(brush.cast());
+            let mut pen = null_mut();
+            GdipCreatePen1(self.line, 1., UnitWorld, &mut pen);
+            // Stroke only the upper contour, leaving the page open below.
+            let mut state = 0;
+            GdipSaveGraphics(self.g, &mut state);
+            GdipSetClipRect(self.g, 0., 0., width, bottom + 2., CombineModeIntersect);
+            GdipDrawPath(self.g, pen, path);
+            GdipRestoreGraphics(self.g, state);
+            GdipDeletePen(pen);
+            GdipDeletePath(path);
+        }
+    }
+
+    pub fn clipped(&self, r: Rect, draw: impl FnOnce()) {
+        unsafe {
+            let mut state = 0;
+            GdipSaveGraphics(self.g, &mut state);
+            GdipSetClipRect(self.g, r.0, r.1, r.2, r.3, CombineModeIntersect);
+            draw();
+            GdipRestoreGraphics(self.g, state);
+        }
+    }
+
+    // The fill, hover stripe and stroke share one contour. Only the section
+    // adjacent to the pointer bends outwards, including on the last row.
+    pub fn menu_band(&self, r: Rect, radius: f32, band: MenuBand) {
+        let Rect(x, y, w, h) = r;
+        let mid = band.mid;
+        let half = band.height * 0.5;
+        let radius = radius.min(h / 2.);
+        unsafe {
+            let mut path = null_mut();
+            if GdipCreatePath(FillModeWinding, &mut path) != 0 {
+                return;
+            }
+            // Each quadrant runs from the horizontal edge to the widest point
+            // of the bulge. Shorten the shoulder as it meets a corner.
+            for (edge, sign, end, dir, reverse) in [
+                (x + w, 1., y, 1., false),
+                (x + w, 1., y + h, -1., true),
+                (x, -1., y + h, -1., false),
+                (x, -1., y, 1., true),
+            ] {
+                let distance = (mid - end) * dir;
+                let corner = radius.min(distance * 0.56);
+                let join = (distance - half - 10.).max(corner);
+                let near = ((half + radius + 7. - distance) / (radius + 7.)).clamp(0., 1.);
+                let side = edge + sign * near * band.reach * 0.88;
+                let outer = edge + sign * band.reach;
+                let bend = (distance - join) * 0.46;
+                let bezier = |a: (f32, f32), b: (f32, f32), c: (f32, f32), d: (f32, f32)| {
+                    let [p, q, s, t] = if reverse { [d, c, b, a] } else { [a, b, c, d] };
+                    GdipAddPathBezier(path, p.0, p.1, q.0, q.1, s.0, s.1, t.0, t.1);
+                };
+                let arc = || {
+                    bezier(
+                        (edge - sign * radius, end),
+                        (edge - sign * radius * 0.44 + sign * near * band.reach, end),
+                        (side, end + dir * corner * 0.44),
+                        (side, end + dir * corner),
+                    )
+                };
+                let bulge = || {
+                    bezier(
+                        (side, end + dir * join),
+                        (side, end + dir * (join + bend)),
+                        (outer, mid - dir * bend),
+                        (outer, mid),
+                    )
+                };
+                if reverse {
+                    bulge();
+                    arc();
+                } else {
+                    arc();
+                    bulge();
+                }
+            }
+            GdipClosePathFigure(path);
+            let mut brush = null_mut();
+            GdipCreateSolidFill(self.card, &mut brush);
+            GdipFillPath(self.g, brush.cast(), path);
+            let mut state = 0;
+            GdipSaveGraphics(self.g, &mut state);
+            GdipSetClipRect(
+                self.g,
+                x - band.reach - 1.,
+                mid - half,
+                w + band.reach * 2. + 2.,
+                band.height,
+                CombineModeIntersect,
+            );
+            GdipSetSolidFillColor(
+                brush,
+                mix(self.card, mix(self.hi, self.ink, 0.055), band.alpha),
+            );
+            GdipFillPath(self.g, brush.cast(), path);
+            GdipRestoreGraphics(self.g, state);
+            GdipDeleteBrush(brush.cast());
+            let mut pen = null_mut();
+            GdipCreatePen1(self.line, 1., UnitWorld, &mut pen);
+            GdipDrawPath(self.g, pen, path);
+            GdipDeletePen(pen);
+            GdipDeletePath(path);
+        }
+    }
+
     pub fn rounded(&self, r: Rect, radius: f32, c: u32) {
         unsafe {
             let Rect(x, y, w, h) = r;
@@ -389,10 +556,6 @@ impl Canvas {
             }
         }
     }
-    pub fn terminal(&self, x: f32, y: f32, col: u32) {
-        self.stroke(&[(x - 7., y - 5.), (x - 2., y), (x - 7., y + 5.)], 1.9, col);
-        self.stroke(&[(x + 1., y + 5.), (x + 8., y + 5.)], 1.9, col);
-    }
     pub fn check(&self, x: f32, y: f32, r: f32, bg: u32, fg: u32) {
         self.dot(x, y, r, bg);
         self.stroke(
@@ -405,10 +568,10 @@ impl Canvas {
             fg,
         );
     }
-    pub fn star(&self, x: f32, y: f32, full: bool, col: u32) {
+    pub fn star(&self, x: f32, y: f32, radius: f32, full: bool, col: u32) {
         let points = (0..=10)
             .map(|i| {
-                let r = if i % 2 == 0 { 9.5 } else { 4.7 };
+                let r = if i % 2 == 0 { radius } else { radius * 0.5 };
                 let (s, c) = (std::f32::consts::PI * i as f32 / 5.).sin_cos();
                 (x + r * s, y - r * c)
             })

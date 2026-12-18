@@ -1,4 +1,5 @@
 use crate::{
+    chrome::{self, Icon},
     journal::{Entry, Journal},
     paint::{Canvas, Rect},
     pt, redraw, work_area, BackBuffer,
@@ -25,7 +26,19 @@ const CLASS: PCWSTR = w!("LocalPanel.Journal");
 const HINT: PCWSTR = w!("Поиск по адресу или ошибке");
 const WIDTH: f32 = 860.;
 const HEIGHT: f32 = 630.;
-const SEARCH: Rect = Rect(474., 90., 358., 40.);
+const PAD: f32 = 24.;
+const RIGHT: f32 = WIDTH - PAD;
+const INNER: f32 = PAD + 16.;
+const CONTENT: f32 = WIDTH - 2. * PAD;
+const SEARCH: Rect = Rect(280., 96., RIGHT - 280., 40.);
+const ROW: f32 = 40.;
+const TOP: f32 = 180.;
+const COLUMN: [f32; 5] = [INNER, 136., 424., 512., 592.];
+const HEADINGS: [&str; 5] = ["Время", "Адрес", "Протокол", "Порт", "Событие"];
+fn cell(i: usize, y: f32, h: f32) -> Rect {
+    let right = COLUMN.get(i + 1).copied().unwrap_or(RIGHT - 16.);
+    Rect(COLUMN[i], y, right - COLUMN[i] - 16., h)
+}
 const PAGE: usize = 7;
 thread_local! { static VIEW:RefCell<Option<View>>=const{RefCell::new(None)}; }
 
@@ -122,6 +135,8 @@ impl View {
             || row.host.to_lowercase().contains(&self.query)
             || row.status.to_lowercase().contains(&self.query)
             || row.network.to_lowercase().contains(&self.query)
+            || row.family.to_lowercase().contains(&self.query)
+            || row.port.is_some_and(|p| p.to_string() == self.query)
     }
     fn page(&mut self, forward: bool) {
         let count = self
@@ -208,68 +223,67 @@ impl View {
         self.hits.push((r, a));
     }
     fn toolbar(&mut self, c: &Canvas, total: usize, failures: usize) {
-        c.rounded(Rect(28., 19., 34., 34.), 10., c.ink);
-        c.terminal(45., 36., c.bg);
-        c.text("Консоль", Rect(74., 16., 176., 40.), 23., true, c.ink, 0);
-        let pause = Rect(502., 19., 132., 34.);
-        c.rounded(
-            pause,
-            17.,
-            if self.paused {
-                c.ink
-            } else if self.hover == Some(Action::Pause) {
-                c.hi
-            } else {
-                c.card
-            },
-        );
-        let ink = if self.paused { c.bg } else { c.ink };
-        let x = if self.paused { 523. } else { 536. };
-        if self.paused {
-            c.stroke(
-                &[(x - 3., 31.), (x + 4., 36.), (x - 3., 41.), (x - 3., 31.)],
-                1.7,
-                ink,
-            );
-        } else {
-            for dx in [-2.5, 2.5] {
-                c.stroke(&[(x + dx, 31.), (x + dx, 41.)], 2., ink);
-            }
+        chrome::caption_divider(c, WIDTH);
+        for a in [Action::Min, Action::Close] {
+            let close = a == Action::Close;
+            let r = chrome::caption_rect(WIDTH, close);
+            let hot = self.hover == Some(a) || self.press == Some(a);
+            chrome::caption_button(c, r, close, if hot { 1. } else { 0. });
+            self.hits.push((r, a));
         }
+        let y = 60.;
+        chrome::icon(c, Icon::Terminal, PAD + 8., y, c.ink);
         c.text(
-            if self.paused {
-                "Продолжить"
-            } else {
-                "Пауза"
-            },
-            Rect(x + 14., 19., 94., 34.),
-            13.,
+            "Консоль",
+            Rect(PAD + 28., y - 18., 200., 36.),
+            22.,
             true,
-            ink,
+            c.ink,
             0,
         );
-        self.hits.push((pause, Action::Pause));
-        self.button(c, Rect(642., 19., 96., 34.), Action::Clear, "Очистить");
-        for (x, a) in [(777., Action::Min), (819., Action::Close)] {
-            if self.hover == Some(a) {
-                c.dot(x, 36., 16., c.hi);
-            }
-            if a == Action::Min {
-                c.stroke(&[(x - 5., 36.), (x + 5., 36.)], 1.6, c.muted);
-            } else {
-                cross(c, x, 36.);
-            }
-            self.hits.push((Rect(x - 17., 19., 34., 34.), a));
-        }
-        c.rounded(Rect(0., 71., WIDTH, 1.), 0., c.line);
-        c.rounded(Rect(28., 90., 239., 40.), 13., c.card);
-        for (r, errors, label) in [
-            (Rect(31., 93., 98., 34.), false, format!("Все   {total}")),
-            (
-                Rect(129., 93., 135., 34.),
+        let mut edge = RIGHT;
+        let (pause, label) = if self.paused {
+            (Icon::Resume, "Продолжить")
+        } else {
+            (Icon::Pause, "Пауза")
+        };
+        for (action, icon, title) in [
+            (Action::Clear, Icon::Clear, "Очистить"),
+            (Action::Pause, pause, label),
+        ] {
+            let text = c.width(title, 13., true).ceil();
+            let width = text + 2. * 16. + 16. + 8.;
+            let rect = Rect(edge - width, y - 16., width, 32.);
+            let active = action == Action::Pause && self.paused;
+            let hot = self.hover == Some(action) || self.press == Some(action);
+            let ink = if active { c.bg } else { c.ink };
+            c.rounded(
+                rect,
+                16.,
+                if active {
+                    c.ink
+                } else if hot {
+                    c.hi
+                } else {
+                    c.card
+                },
+            );
+            chrome::icon(c, icon, rect.0 + 24., y, ink);
+            c.text(
+                title,
+                Rect(rect.0 + 40., rect.1, text + 2., rect.3),
+                13.,
                 true,
-                format!("Ошибки   {failures}"),
-            ),
+                ink,
+                0,
+            );
+            self.hits.push((rect, action));
+            edge = rect.0 - 8.;
+        }
+        c.rounded(Rect(PAD, 96., 240., 40.), 13., c.card);
+        for (r, errors, title, count) in [
+            (Rect(PAD + 4., 100., 100., 32.), false, "Все", total),
+            (Rect(PAD + 104., 100., 132., 32.), true, "Ошибки", failures),
         ] {
             let a = Action::Errors(errors);
             let active = self.errors == errors;
@@ -279,19 +293,37 @@ impl View {
             } else if self.hover == Some(a) {
                 c.rounded(r, 10., c.hi);
             }
-            c.center(&label, r, 13., true, if active { c.ink } else { c.muted });
+            let count = count.to_string();
+            let tw = c.width(title, 13., true);
+            let nw = c.width(&count, 12., false);
+            let left = r.0 + (r.2 - tw - nw - 8.) / 2.;
+            c.text(
+                title,
+                Rect(left, r.1, tw + 1., r.3),
+                13.,
+                true,
+                if active { c.ink } else { c.muted },
+                0,
+            );
+            c.text(
+                &count,
+                Rect(left + tw + 8., r.1, nw + 1., r.3),
+                12.,
+                false,
+                c.muted,
+                0,
+            );
             self.hits.push((r, a));
         }
         c.rounded(SEARCH, 13., c.card);
-        c.arc(493., 109., 5.8, 0., 360., 1.6, c.muted);
-        c.stroke(&[(497., 113.), (501., 117.)], 1.6, c.muted);
+        let (sx, sy) = (SEARCH.0 + 18., SEARCH.1 + SEARCH.3 / 2.);
+        c.arc(sx, sy - 1., 5.8, 0., 360., 1.6, c.muted);
+        c.stroke(&[(sx + 4., sy + 3.), (sx + 8., sy + 7.)], 1.6, c.muted);
         self.hits.push((SEARCH, Action::Search));
         if !self.query.is_empty() {
-            if self.hover == Some(Action::Reset) {
-                c.dot(813., 110., 13., c.hi);
-            }
-            cross(c, 813., 110.);
-            self.hits.push((Rect(797., 94., 32., 32.), Action::Reset));
+            cross(c, RIGHT - 20., sy);
+            self.hits
+                .push((Rect(RIGHT - 36., sy - 16., 32., 32.), Action::Reset));
         }
     }
     fn draw(&mut self, c: &Canvas) {
@@ -313,64 +345,44 @@ impl View {
         let count = ids.len();
         self.offset = self.offset.min(count.saturating_sub(1) / PAGE * PAGE);
         let visible = &ids[self.offset..(self.offset + PAGE).min(count)];
-        for (x, title) in [
-            (42., "Время"),
-            (149., "Адрес"),
-            (466., "Порт"),
-            (545., "Событие"),
-        ] {
-            c.text(title, Rect(x, 144., 140., 28.), 12., true, c.muted, 0);
+        for (i, title) in HEADINGS.iter().enumerate() {
+            c.text(title, cell(i, 144., 32.), 12., true, c.muted, 0);
         }
-        c.rounded(Rect(28., 176., 804., 1.), 0., c.line);
+        c.rounded(Rect(PAD, 175., CONTENT, 1.), 0., c.line);
         let focus = self
             .selected
             .and_then(|id| ids.iter().find(|&&i| self.rows[i].id == id))
             .or_else(|| visible.first());
         for (n, &i) in visible.iter().enumerate() {
             let row = &self.rows[i];
-            let y = 182. + n as f32 * 40.;
-            let r = Rect(28., y, 804., 38.);
+            let y = TOP + n as f32 * ROW;
+            let r = Rect(PAD, y, CONTENT, ROW);
             let a = Action::Select(row.id);
             if focus == Some(&i) || self.hover == Some(a) {
                 c.rounded(r, 10., if focus == Some(&i) { c.hi } else { c.card });
             }
-            c.text(&row.time, Rect(42., y, 98., 38.), 13., false, c.muted, 0);
-            c.text(&row.host, Rect(149., y, 297., 38.), 14., true, c.ink, 0);
+            c.text(&row.time, cell(0, y, ROW), 13., false, c.muted, 0);
+            c.text(&row.host, cell(1, y, ROW), 13., true, c.ink, 0);
+            c.text(row.network, cell(2, y, ROW), 13., false, c.muted, 0);
             let port = row
                 .port
                 .map(|p| p.to_string())
                 .unwrap_or_else(|| "—".into());
-            c.text(&port, Rect(466., y, 72., 38.), 13., false, c.muted, 0);
-            let x = 553.;
-            let mid = y + 19.;
-            if row.error {
-                c.dot(x, mid, 8., c.ink);
-                c.center("!", Rect(x - 8., mid - 8., 16., 16.), 12., true, c.bg);
-            } else if row.status == "Завершено" {
-                c.stroke(
-                    &[(x - 5., mid), (x - 1.5, mid + 3.5), (x + 5., mid - 3.5)],
-                    1.6,
-                    c.muted,
-                );
+            c.text(&port, cell(3, y, ROW), 13., false, c.muted, 0);
+            let error_ink = if self.dark { 0xffff8383 } else { 0xffb52630 };
+            let ink = if row.error {
+                error_ink
+            } else if focus == Some(&i) {
+                c.ink
             } else {
-                c.stroke(&[(x - 4., mid + 4.), (x + 4., mid - 4.)], 1.5, c.muted);
-                c.stroke(
-                    &[(x - 3., mid - 4.), (x + 4., mid - 4.), (x + 4., mid + 3.)],
-                    1.5,
-                    c.muted,
-                );
-            }
-            c.text(
-                row.status,
-                Rect(571., y, 225., 38.),
-                13.,
-                row.error,
-                if row.error { c.ink } else { c.muted },
-                0,
-            );
+                c.muted
+            };
+            c.text(row.status, cell(4, y, ROW), 13., row.error, ink, 0);
             if focus == Some(&i) {
+                let x = RIGHT - 20.;
+                let mid = y + ROW / 2.;
                 c.stroke(
-                    &[(809., mid - 4.), (813., mid), (809., mid + 4.)],
+                    &[(x - 2., mid - 4.), (x + 2., mid), (x - 2., mid + 4.)],
                     1.5,
                     c.muted,
                 );
@@ -393,48 +405,59 @@ impl View {
                     "Подключитесь и откройте сайт через Panel.",
                 )
             };
-            c.center(title, Rect(28., 283., 804., 36.), 20., true, c.ink);
-            c.center(hint, Rect(28., 322., 804., 26.), 14., false, c.muted);
+            c.center(title, Rect(PAD, 283., CONTENT, 36.), 20., true, c.ink);
+            c.center(hint, Rect(PAD, 322., CONTENT, 26.), 14., false, c.muted);
         }
-        c.rounded(Rect(28., 474., 804., 86.), 15., c.card);
-        if let Some(&i) = focus {
+        let details = TOP + ROW * PAGE as f32 + 12.;
+        c.rounded(Rect(PAD, details, CONTENT, 84.), 14., c.card);
+        let (title, detail) = if let Some(&i) = focus {
             let row = &self.rows[i];
-            c.text(&row.host, Rect(46., 486., 565., 26.), 15., true, c.ink, 0);
-            let label = format!("{}    {}", row.network, row.time);
-            c.text(&label, Rect(616., 486., 196., 26.), 12., true, c.muted, 2);
+            let mut meta = row.network.to_string();
+            if !row.family.is_empty() {
+                meta.push_str(&format!("  ·  {}", row.family));
+            }
+            if let Some(port) = row.port {
+                meta.push_str(&format!("  ·  {port}"));
+            }
+            meta.push_str(&format!("  ·  {}", row.time));
             c.text(
-                row.detail,
-                Rect(46., 515., 765., 28.),
-                13.5,
-                false,
-                c.ink,
-                0,
-            );
-        } else {
-            c.text(
-                "Подробности соединения",
-                Rect(46., 486., 740., 26.),
-                15.,
-                true,
-                c.ink,
-                0,
-            );
-            c.text(
-                "Выберите строку, чтобы увидеть причину ошибки или состояние запроса.",
-                Rect(46., 515., 760., 28.),
-                13.5,
+                &meta,
+                Rect(RIGHT - 244., details + 12., 228., 24.),
+                12.,
                 false,
                 c.muted,
-                0,
+                2,
             );
-        }
+            (row.host.as_str(), row.detail)
+        } else {
+            (
+                "Подробности соединения",
+                "Выберите строку, чтобы увидеть причину ошибки или состояние запроса.",
+            )
+        };
+        c.text(
+            title,
+            Rect(INNER, details + 12., CONTENT - 280., 24.),
+            14.,
+            true,
+            c.ink,
+            0,
+        );
+        c.text(
+            detail,
+            Rect(INNER, details + 40., CONTENT - 32., 28.),
+            13.,
+            false,
+            c.muted,
+            0,
+        );
         c.text(
             if self.paused {
                 "Список на паузе, запись продолжается"
             } else {
                 "Последние 500 событий хранятся в памяти"
             },
-            Rect(28., 577., 375., 33.),
+            Rect(PAD, 572., 390., 34.),
             12.,
             false,
             c.muted,
@@ -447,12 +470,19 @@ impl View {
                 self.offset + visible.len(),
                 count
             );
-            c.text(&text, Rect(433., 577., 192., 33.), 13., false, c.muted, 2);
+            c.text(
+                &text,
+                Rect(RIGHT - 360., 572., 160., 34.),
+                13.,
+                false,
+                c.muted,
+                2,
+            );
             if self.offset > 0 {
-                self.button(c, Rect(650., 577., 86., 33.), Action::Prev, "Назад");
+                self.button(c, Rect(RIGHT - 184., 572., 88., 34.), Action::Prev, "Назад");
             }
             if self.offset + PAGE < count {
-                self.button(c, Rect(746., 577., 86., 33.), Action::Next, "Далее");
+                self.button(c, Rect(RIGHT - 88., 572., 88., 34.), Action::Next, "Далее");
             }
         }
     }
@@ -533,7 +563,7 @@ impl View {
         MoveWindow(
             self.edit,
             px(SEARCH.0 + 38.),
-            px(SEARCH.1 + 11.),
+            px(SEARCH.1 + SEARCH.3 * 0.5) - px(19.) / 2,
             px(SEARCH.2 - 74.),
             px(19.),
             0,
@@ -721,7 +751,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 };
                 ScreenToClient(hwnd, &mut p);
                 let (x, y) = (p.x as f32 / v.scale, p.y as f32 / v.scale);
-                return Some(if y < 71. && v.hit(x, y).is_none() {
+                return Some(if y < 88. && v.hit(x, y).is_none() {
                     HTCAPTION
                 } else {
                     HTCLIENT
@@ -777,6 +807,18 @@ unsafe extern "system" fn wnd(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRE
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn header_and_rows_share_column_boundaries() {
+        for i in 0..COLUMN.len() {
+            let heading = cell(i, 144., 32.);
+            let bottom = cell(i, TOP + (PAGE - 1) as f32 * ROW, ROW);
+            assert_eq!(heading.0, bottom.0);
+            assert_eq!(heading.2, bottom.2);
+            assert!(bottom.0 + bottom.2 <= COLUMN.get(i + 1).copied().unwrap_or(RIGHT) - 16.);
+        }
+        assert_eq!(SEARCH.0 + SEARCH.2, RIGHT);
+        assert!(TOP + PAGE as f32 * ROW + 12. + 84. + 16. + 34. <= HEIGHT - PAD);
+    }
     #[test]
     fn pause_keeps_the_view_stable_and_search_matches_errors() {
         let log = Journal::default();
