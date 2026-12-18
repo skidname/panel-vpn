@@ -1,5 +1,5 @@
-//! Multiple independent subscriptions in one DPAPI-protected store.
-//! Owner zero denotes manually added servers. A server may have multiple owners.
+// Multiple independent subscriptions in one profile store.
+// Owner zero denotes manually added servers. A server may have multiple owners.
 use super::*;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;

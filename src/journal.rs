@@ -549,7 +549,9 @@ impl Journal {
             log.add(key, "sing-box".into(), None, "Ядро")
         };
         row.status = status;
-        row.detail = detail;
+        row.detail = if status == "Сеть недоступна" && row.family == "IPv6" {
+            "Для этого адреса нет маршрута IPv6. Проверьте доступность IPv4 и выбранный маршрут приложения."
+        } else { detail };
         row.error = true;
         log.revision += 1;
     }

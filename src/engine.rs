@@ -177,178 +177,14 @@ impl Drop for Core {
 fn listen() -> R<TcpListener> {
     TcpListener::bind(("127.0.0.1", 0)).map_err(|_| FAIL)
 }
-// Resolve only the VPN endpoint on the physical network, before TUN changes
-// Windows DNS. Keep SNI, Reality and transport settings and never change the saved profile.
-fn prepare_endpoint(cfg: &mut Value) -> R<()> {
-    let server = cfg["outbounds"][0]["server"]
-        .as_str()
-        .ok_or(FAIL)?
-        .to_owned();
-    if server.trim_matches(['[', ']']).parse::<IpAddr>().is_ok() {
-        return Ok(());
-    }
-    let ips = resolve_endpoint(&server)?;
-    apply_endpoint(cfg, 0, &server, &ips)
-}
-
-fn resolve_endpoint(server: &str) -> R<Vec<IpAddr>> {
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    let hostname = server.to_owned();
-    thread::spawn(move || {
-        let addrs = (hostname.as_str(), 0)
-            .to_socket_addrs()
-            .map(|list| list.map(|s| s.ip()).collect::<Vec<_>>());
-        let _ = tx.send(addrs);
-    });
-    rx.recv_timeout(Duration::from_secs(5))
-        .map_err(|_| "DNS не ответил при поиске VPN-сервера")?
-        .map_err(|_| "Windows не нашла адрес VPN-сервера")
-}
-fn apply_endpoint(cfg: &mut Value, index: usize, server: &str, ips: &[IpAddr]) -> R<()> {
-    match ips {
-        [] => Err("У VPN-сервера нет доступных адресов"),
-        [ip] => {
-            let out = &mut cfg["outbounds"][index];
-            if out["tls"]["enabled"] == true
-                && out["tls"]["server_name"].as_str().is_none_or(str::is_empty)
-            {
-                out["tls"]["server_name"] = json!(server);
-            }
-            out["server"] = json!(ip);
-            Ok(())
-        }
-        _ => {
-            // Preserve all A/AAAA answers for sing-box's connection fallback.
-            let strategy = if ips.iter().all(IpAddr::is_ipv4) {
-                "ipv4_only"
-            } else if ips.iter().all(IpAddr::is_ipv6) {
-                "ipv6_only"
-            } else {
-                "prefer_ipv4"
-            };
-            let tag = if index == 0 {
-                "endpoint".to_owned()
-            } else {
-                format!("endpoint{index}")
-            };
-            cfg["dns"]["servers"]
-                .as_array_mut()
-                .ok_or(FAIL)?
-                .push(json!({
-                    "type":"hosts","tag":tag,"predefined":{(server):ips}
-                }));
-            cfg["outbounds"][index]["domain_resolver"] = json!({"server":tag,"strategy":strategy});
-            Ok(())
-        }
-    }
-}
-pub fn config(out: &Value, mode: Mode, port: u16, ctrl: u16, token: &str) -> Value {
-    let mut v = json!({"log":{"level":"debug","timestamp":false},"outbounds":[out],
- "inbounds":[{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":port}],
- "route":{"final":"tunnel","default_domain_resolver":"base"},
- "dns":{"servers":[{"type":"local","tag":"base"}]},
- "experimental":{"clash_api":{"external_controller":format!("127.0.0.1:{ctrl}"),"secret":token}}});
-    if mode == Mode::Tun {
-        v["inbounds"] = json!([{"type":"tun","tag":"in","address":["172.29.55.1/30","fdfe:1234::1/126"],"auto_route":true,"strict_route":true,"stack":"mixed","dns_mode":"hijack"}]);
-        v["route"]["auto_detect_interface"] = json!(true);
-        // Read a domain hint for web traffic without overriding the packet destination.
-        v["route"]["rules"] = json!([
-            {"port":53,"action":"hijack-dns"},
-            {"port":[80,443,8080,8443],"action":"sniff","sniffer":["tls","http","quic"],"timeout":"100ms"}
-        ]);
-        // Both DoH connections use numeric endpoints and the profile outbound.
-        // Never bootstrap a fallback through Windows DNS while TUN owns port 53.
-        v["dns"]["servers"].as_array_mut().unwrap().extend([
-            json!({"type":"https","tag":"remote","server":"1.1.1.1","detour":"tunnel"}),
-            json!({"type":"https","tag":"backup","server":"1.0.0.1","detour":"tunnel",
-                   "tls":{"server_name":"cloudflare-dns.com"}}),
-        ]);
-        v["dns"]["final"] = json!("remote");
-        // Some VLESS exits accept the IPv6 connection but close it before TLS.
-        // Let clients use the live A records for ChatGPT over the same tunnel.
-        // No fixed service IPs, system DNS changes or direct routing exceptions.
-        // Return valid negative and empty answers as-is. Query the second
-        // endpoint only if the first timed out, failed or returned an error.
-        v["dns"]["rules"] = json!([
-            {"domain_suffix":["chatgpt.com","openai.com","oaistatic.com","oaiusercontent.com"],
-             "query_type":["AAAA"],"action":"predefined","rcode":"NOERROR"},
-            {"action":"evaluate","server":"remote","timeout":"1500ms"},
-            {"match_response":true,"response_rcode":"NOERROR","action":"respond"},
-            {"match_response":true,"response_rcode":"NXDOMAIN","action":"respond"},
-            {"action":"route","server":"backup","timeout":"2500ms"}
-        ]);
-        v["dns"]["optimistic"] = json!({"enabled":true,"timeout":"1m"});
-        v["dns"]["timeout"] = json!("5s");
-    }
-    v
-}
-
-// Only install the switch in full TUN. Applying it to split routing could
-// break direct IPv6 connections on a working local network.
-fn full_tun_guard(cfg: &mut Value) {
-    cfg["experimental"]["clash_api"]["default_mode"] = json!("Rule");
-    // Keep interception of DNS (including the TUN IPv6 DNS address) first.
-    // Reject cached IPv6 destinations promptly so apps can retry over IPv4.
-    cfg["route"]["rules"].as_array_mut().unwrap().insert(
-        1,
-        json!({
-            "clash_mode":"IPv4","inbound":"in","ip_version":6,"action":"reject","no_drop":true
-        }),
-    );
-    cfg["dns"]["rules"].as_array_mut().unwrap().insert(
-        0,
-        json!({
-            "clash_mode":"IPv4","query_type":["AAAA"],"action":"predefined","rcode":"NOERROR"
-        }),
-    );
-}
+include!("engine/endpoint.rs");
+include!("engine/config.rs");
+include!("engine/family.rs");
 pub enum Sample {
     Traffic(u64, u64, u64),
     Latency(u64, Option<u64>),
 }
-fn request(port: u16, token: &str, path: &str) -> Option<BufReader<TcpStream>> {
-    controller_request(port, token, path, None)
-}
-fn controller_request(
-    port: u16,
-    token: &str,
-    path: &str,
-    patch: Option<&str>,
-) -> Option<BufReader<TcpStream>> {
-    let mut sock = TcpStream::connect_timeout(
-        &SocketAddr::from(([127, 0, 0, 1], port)),
-        Duration::from_millis(300),
-    )
-    .ok()?;
-    sock.set_read_timeout(Some(Duration::from_secs(8))).ok()?;
-    sock.set_write_timeout(Some(Duration::from_secs(1))).ok()?;
-    let (method, content, expected) = match patch {
-        Some(body) => (
-            "PATCH",
-            format!(
-                "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            ),
-            "204",
-        ),
-        None => ("GET", "\r\n".to_owned(), "200"),
-    };
-    write!(sock,"{method} {path} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n{content}").ok()?;
-    let mut reader = BufReader::new(sock);
-    let mut line = String::new();
-    reader.by_ref().take(1024).read_line(&mut line).ok()?;
-    if line.split_whitespace().nth(1) != Some(expected) {
-        return None;
-    }
-    for _ in 0..64 {
-        line.clear();
-        reader.by_ref().take(4096).read_line(&mut line).ok()?;
-        if line == "\r\n" {
-            return Some(reader);
-        }
-    }
-    None
-}
+include!("engine/controller.rs");
 fn traffic(ctrl: u16, key: String, serial: u64, tx: Sender<Sample>) {
     let Some(mut rd) = request(ctrl, &key, "/traffic") else {
         return;
@@ -375,35 +211,7 @@ pub fn core_path() -> PathBuf {
         .unwrap_or_default()
         .with_file_name("sing-box.exe")
 }
-// Both the overview and server list time the same request through an outbound.
-// No endpoint ICMP or bare TCP handshakes are used as substitutes.
-const CHECK_URL: &str = "https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204";
-
-#[derive(Clone)]
-pub(crate) struct Controller {
-    port: u16,
-    token: String,
-}
-
 impl Controller {
-    fn use_ipv4(&self) -> bool {
-        if controller_request(
-            self.port,
-            &self.token,
-            "/configs",
-            Some(r#"{"mode":"IPv4"}"#),
-        )
-        .is_none()
-        {
-            return false;
-        }
-        request(self.port, &self.token, "/configs")
-            .and_then(|rd| serde_json::from_reader::<_, Value>(rd.take(16384)).ok())
-            .is_some_and(|cfg| cfg["mode"] == "IPv4")
-    }
-
-    // Numeric HTTPS targets force the tested address family through the
-    // selected outbound. A bare TCP connect to a proxy isn't sufficient.
     fn check_families(&self, journal: Journal) {
         let reachable = |address: &str| {
             let url = format!("https://{address}/");
@@ -430,18 +238,6 @@ impl Controller {
                     .event(format_args!("tun.ipv4_fallback switch_failed"));
             }
         }
-    }
-    fn check(&self, tag: &str, url: &str) -> Option<u64> {
-        let path = format!("/proxies/{tag}/delay?timeout=5000&url={url}");
-        let rd = request(self.port, &self.token, &path)?;
-        let result = serde_json::from_reader::<_, Value>(rd.take(4096)).ok()?;
-        result["delay"].as_u64().filter(|ms| *ms > 0 && *ms <= 5000)
-    }
-    pub fn check_profile(&self, index: usize) -> Option<u64> {
-        self.check(&format!("probe{index}"), CHECK_URL)
-    }
-    pub fn delay(&self) -> Option<u64> {
-        self.check("tunnel", CHECK_URL)
     }
 }
 
@@ -636,6 +432,10 @@ impl Core {
                 routes.apply(&mut cfg);
                 if full_tun {
                     full_tun_guard(&mut cfg);
+                } else if mode == Mode::Tun {
+                    let direct = direct_ipv4_only();
+                    journal.debug().event(format_args!("s={serial} tun.split direct_ipv4_only={direct}"));
+                    split_guard(&mut cfg, direct);
                 }
                 if mode == Mode::Tun && locate.is_some() {
                     add_trace_route(&mut cfg, port, "tunnel");
@@ -654,7 +454,7 @@ impl Core {
         let tx2 = tx.clone();
         let stats = core.controller();
         thread::spawn(move || traffic(stats.port, stats.token, serial, tx2));
-        if full_tun {
+        if mode == Mode::Tun {
             let controller = core.controller();
             let journal = journal.clone();
             thread::spawn(move || controller.check_families(journal));
@@ -964,6 +764,7 @@ mod tests {
             }
             assert_eq!(rules.selected.len(), 1);
             rules.apply(&mut cfg);
+            split_guard(&mut cfg, true);
             assert_eq!(cfg["route"]["final"], "direct");
             check_config(&cfg);
         }
@@ -982,6 +783,7 @@ mod tests {
             }
             routes.zap.enabled = true;
             routes.apply(&mut cfg);
+            split_guard(&mut cfg, true);
             add_trace_route(&mut cfg, 19902, "tunnel");
             check_config(&cfg);
         }

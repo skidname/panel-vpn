@@ -1,4 +1,9 @@
 /target/
+/arch/target/
+/arch/pkg/
+/arch/srcdir/
+/arch/*.pkg.tar.*
+__pycache__/
 /dist/
 *.dat
 *.tmp

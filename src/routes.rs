@@ -1,9 +1,11 @@
 //! Split routing for the TUN inbound only. Profile probes and DNS keep their
 //! own outbound. Custom apps are stored by image path, never by a reusable PID.
+#[cfg(windows)]
 pub mod transfer;
 use crate::profiles::R;
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, path::Path, sync::LazyLock};
+#[cfg(windows)]
 use windows_sys::Win32::{
     Foundation::CloseHandle,
     System::Threading::{
@@ -64,6 +66,7 @@ pub struct Rules {
     pub custom: Vec<String>,
 }
 
+#[cfg(windows)]
 fn image_path(pid: u32) -> R<String> {
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
@@ -82,6 +85,7 @@ fn image_path(pid: u32) -> R<String> {
     }
 }
 
+#[cfg(windows)]
 fn local_exe(s: &str) -> bool {
     let path = Path::new(s);
     path.is_absolute()
@@ -109,6 +113,7 @@ fn domain(s: &str) -> Option<String> {
     .then_some(host)
 }
 
+#[cfg(windows)]
 fn custom_key(raw: &str) -> R<String> {
     let s = raw.trim().trim_matches('"').trim();
     if s.is_empty() {
@@ -146,6 +151,7 @@ fn quote(s: &str) -> String {
     out
 }
 
+#[cfg(windows)]
 fn app_patterns(item: &Entry, patterns: &mut Vec<String>) {
     // Opera and GX both run opera.exe. Yandex uses the generic browser.exe.
     let folder = match item.id {
@@ -158,6 +164,9 @@ fn app_patterns(item: &Entry, patterns: &mut Vec<String>) {
         patterns.push(format!(r"(?i)\\{folder}{}$", quote(name)));
     }
 }
+
+#[cfg(target_os = "linux")]
+include!("../arch/src/apps.rs");
 
 impl Rules {
     pub fn from_json(v: &Value) -> Self {
@@ -331,7 +340,8 @@ impl Rules {
             } else {
                 let key = self.key(i);
                 if local_exe(key) {
-                    patterns.push(format!("(?i)^{}$", quote(key)));
+                    let prefix = if cfg!(windows) { "(?i)" } else { "" };
+                    patterns.push(format!("{prefix}^{}$", quote(key)));
                 } else {
                     suffixes.insert(key);
                 }
@@ -371,7 +381,7 @@ impl Rules {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
     use crate::engine::{config, Mode};
