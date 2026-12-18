@@ -7,7 +7,7 @@ arch=('x86_64')
 url="https://github.com/skidname/panel-vpn"
 license=('LicenseRef-Panel')
 depends=('glibc' 'gcc-libs' 'python' 'wine' 'xorg-xwayland' 'sing-box>=1.14.9' 'sing-box<1.15' 'iproute2' 'polkit' 'nftables' 'curl' 'ca-certificates')
-makedepends=('cargo' 'mingw-w64-gcc' 'rustup')
+makedepends=('mingw-w64-gcc' 'rustup')
 optdepends=('hyprpolkitagent: graphical polkit prompt on Hyprland'
             'xray: optional Xray core'
             'ttf-dejavu: Cyrillic font')

@@ -289,11 +289,11 @@ impl App {
                 c,
                 Rect(right - 118., y + 11., 118., 34.),
                 Act::CheckUpdates,
-                (if cfg!(feature = "arch-desktop") {
+                if cfg!(feature = "arch-desktop") {
                     "Релизы"
                 } else {
                     "Проверить"
-                }),
+                },
                 true,
                 false,
                 13.,
