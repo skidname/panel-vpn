@@ -1,10 +1,10 @@
-# Подключение VPN для Windows x64
+# Panel для Windows x64
 
 Клиент на Rust использует Win32, GDI+ и встроенный шрифт Inter. Отдельный процесс sing-box запускается при подключении и завершается при отключении или закрытии окна. Приложение не требует браузера, веб-интерфейса или стороннего клиента.
 
 ## Установка
 
-Скачайте один файл **[panel-vpn-1.2.0-setup-x64.exe](https://github.com/skidname/panel-vpn/releases/download/v1.2.0/panel-vpn-1.2.0-setup-x64.exe)**. В нём уже есть приложение, шрифт и ядро. Закройте запущенный клиент перед обновлением. Откройте установщик, прочитайте [условия использования](https://github.com/skidname/panel-vpn/blob/v1.2.0/installer/TERMS.txt), выберите папку программы и папку данных. Для установки достаточно обычной учётной записи Windows.
+Скачайте один файл **[Panel-1.2.1-setup-x64.exe](https://github.com/skidname/panel-vpn/releases/download/v1.2.1/Panel-1.2.1-setup-x64.exe)**. В нём уже есть приложение, шрифт и ядро. Закройте запущенный клиент перед обновлением. Откройте установщик, прочитайте [условия использования](https://github.com/skidname/panel-vpn/blob/v1.2.1/installer/TERMS.txt), выберите папку программы и папку данных. Для установки достаточно обычной учётной записи Windows.
 
 Папка данных содержит зашифрованные настройки и профили. При обновлении оставьте прежний путь. Выбор новой папки не переносит файлы. Удалить программу можно в параметрах Windows в разделе «Установленные приложения». Папка с личными данными сохраняется.
 
@@ -43,5 +43,5 @@ Ctrl+I открывает импорт, Ctrl+K открывает серверы
 
 ## Сторонние компоненты
 
-- [Inter 4.1](https://github.com/rsms/inter/releases/tag/v4.1) распространяется по [SIL Open Font License 1.1](https://github.com/skidname/panel-vpn/blob/v1.2.0/fonts/LICENSE.txt).
+- [Inter 4.1](https://github.com/rsms/inter/releases/tag/v4.1) распространяется по [SIL Open Font License 1.1](https://github.com/skidname/panel-vpn/blob/v1.2.1/fonts/LICENSE.txt).
 - Ядро [sing-box](https://github.com/SagerNet/sing-box/releases/tag/v1.14.9) и сопровождающая библиотека поставляются отдельно от исходного кода интерфейса. Установщик для Windows содержит неизменённые файлы ядра. [Исходный код версии 1.14.9](https://github.com/SagerNet/sing-box/archive/refs/tags/v1.14.9.zip) и [условия распространения](https://github.com/SagerNet/sing-box/blob/v1.14.9/LICENSE) доступны в репозитории проекта.

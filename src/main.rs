@@ -243,7 +243,7 @@ unsafe fn run() {
     let hwnd = CreateWindowExW(
         WS_EX_APPWINDOW,
         CLASS,
-        w!("Подключение"),
+        w!("Panel"),
         WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
         0,
         0,

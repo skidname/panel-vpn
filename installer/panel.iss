@@ -1,14 +1,14 @@
 #ifndef Version
-  #define Version "1.2.0"
+  #define Version "1.2.1"
 #endif
 #ifndef Payload
   #define Payload "..\dist\payload"
 #endif
 [Setup]
 AppId={{4D53B28E-C97D-409C-85A9-F1A1F622369F}
-AppName=Panel VPN
+AppName=Panel
 AppVersion={#Version}
-AppVerName=Panel VPN {#Version}
+AppVerName=Panel {#Version}
 AppPublisher=skidname
 AppPublisherURL=https://github.com/skidname/panel-vpn
 AppSupportURL=https://github.com/skidname/panel-vpn/issues
@@ -20,20 +20,20 @@ UsePreviousAppDir=yes
 DisableDirPage=no
 DisableProgramGroupPage=yes
 AllowNoIcons=yes
-DefaultGroupName=Panel VPN
+DefaultGroupName=Panel
 PrivilegesRequired=lowest
 SetupArchitecture=x64
 ArchitecturesAllowed=x64compatible
 MinVersion=10.0.17763
 OutputDir=..\dist
-OutputBaseFilename=panel-vpn-{#Version}-setup-x64
+OutputBaseFilename=Panel-{#Version}-setup-x64
 VersionInfoVersion={#Version}.0
-VersionInfoProductName=Panel VPN
-VersionInfoDescription=Установка Panel VPN для Windows x64
+VersionInfoProductName=Panel
+VersionInfoDescription=Установка Panel для Windows x64
 VersionInfoCompany=skidname
 SetupIconFile=..\panel.ico
 UninstallDisplayIcon={app}\Panel.exe
-UninstallDisplayName=Panel VPN
+UninstallDisplayName=Panel
 WizardStyle=modern dark hidebevels includetitlebar
 WizardSizePercent=115
 WizardImageFile=map.png
@@ -62,7 +62,7 @@ WizardSelectDir=Папка программы
 SelectDirDesc=Куда установить приложение?
 SelectDirLabel3=В эту папку будут установлены приложение, ядро sing-box и необходимые библиотеки.
 SelectDirBrowseLabel=Оставьте предложенный путь или нажмите «Обзор», чтобы выбрать другую папку.
-FinishedHeadingLabel=Panel VPN установлен
+FinishedHeadingLabel=Panel установлен
 FinishedLabelNoIcons=Приложение готово к запуску.
 FinishedLabel=Откройте приложение и добавьте свою подписку. Для подключения через TUN требуется запуск от имени администратора.
 
@@ -79,11 +79,11 @@ Source: "TERMS.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "storage.template"; DestDir: "{app}"; DestName: "Panel.storage"; Flags: ignoreversion; AfterInstall: WriteLocation
 
 [Icons]
-Name: "{userprograms}\Подключение VPN"; Filename: "{app}\Panel.exe"; WorkingDir: "{app}"; IconFilename: "{app}\Panel.exe"; Check: not WizardNoIcons
-Name: "{userdesktop}\Подключение VPN"; Filename: "{app}\Panel.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{userprograms}\Panel"; Filename: "{app}\Panel.exe"; WorkingDir: "{app}"; IconFilename: "{app}\Panel.exe"; Check: (not WizardNoIcons) and CanCreateLink('{userprograms}')
+Name: "{userdesktop}\Panel"; Filename: "{app}\Panel.exe"; WorkingDir: "{app}"; Tasks: desktopicon; Check: CanCreateLink('{userdesktop}')
 
 [Run]
-Filename: "{app}\Panel.exe"; Description: "Запустить Panel VPN"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\Panel.exe"; Description: "Запустить Panel"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent
 
 [Code]
 var
@@ -96,14 +96,56 @@ function ReserveProbe(Folder, Prefix: String; Unique: Cardinal; FileName: String
 function DriveKind(Root: String): Cardinal;
   external 'GetDriveTypeW@kernel32.dll stdcall';
 
+function IsPanelLink(Path: String): Boolean;
+var
+  Shell, Link: Variant;
+  Target: String;
+begin
+  Result := False;
+  if not FileExists(Path) then Exit;
+  try
+    Shell := CreateOleObject('WScript.Shell');
+    Link := Shell.CreateShortcut(Path);
+    Target := Link.TargetPath;
+    Result := CompareText(Target, ExpandConstant('{app}\Panel.exe')) = 0;
+  except
+    Log('Could not read shortcut: ' + Path);
+  end;
+end;
+
+function CanCreateLink(Folder: String): Boolean;
+var
+  Path: String;
+begin
+  Path := ExpandConstant(Folder + '\Panel.lnk');
+  Result := (not FileExists(Path)) or IsPanelLink(Path);
+end;
+
+procedure RemovePreviousLink(Folder: String);
+var
+  Path: String;
+begin
+  Path := Folder + '\Подключение VPN.lnk';
+  if IsPanelLink(Path) and IsPanelLink(Folder + '\Panel.lnk') then
+    DeleteFile(Path);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then begin
+    RemovePreviousLink(ExpandConstant('{userprograms}'));
+    RemovePreviousLink(ExpandConstant('{userdesktop}'));
+  end;
+end;
+
 function ProgramFolder(Param: String): String;
 begin
   if (DriveKind('D:\') = 3) and FileExists('D:\LocalPanel\app\Panel.exe') then
     Result := 'D:\LocalPanel\app'
   else if DriveKind('D:\') = 3 then
-    Result := 'D:\Panel VPN'
+    Result := 'D:\Panel'
   else
-    Result := ExpandConstant('{localappdata}\Programs\Panel VPN');
+    Result := ExpandConstant('{localappdata}\Programs\Panel');
 end;
 
 function DefaultStorage: String;

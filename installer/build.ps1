@@ -61,7 +61,7 @@ try {
     [IO.File]::WriteAllText((Join-Path $Licenses 'rust.txt'), $Notices.ToString())
     & $Compiler '/Q' "/DVersion=$Version" "/DPayload=$Stage" "/O$Output" (Join-Path $PSScriptRoot 'panel.iss')
     if ($LASTEXITCODE -ne 0) {throw 'Inno Setup failed'}
-    $FileName = "panel-vpn-$Version-setup-x64.exe"
+    $FileName = "Panel-$Version-setup-x64.exe"
     $Hash = (Get-FileHash -LiteralPath (Join-Path $Output $FileName)).Hash.ToLowerInvariant()
     [IO.File]::WriteAllText((Join-Path $Output 'SHA256SUMS.txt'), "$Hash  $FileName"+[char]10)
     Write-Output "Build $Stage"
