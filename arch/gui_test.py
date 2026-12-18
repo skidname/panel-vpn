@@ -16,8 +16,7 @@ with tempfile.TemporaryDirectory() as temp:
     spec.loader.exec_module(panel)
     from PySide6.QtTest import QTest
     app = panel.QApplication([])
-    app.setStyle("Fusion")
-    app.setStyleSheet(panel.STYLE)
+    panel.theme(app)
     assert app.platformName() == "wayland", app.platformName()
     widget = panel.Panel()
     widget.show()

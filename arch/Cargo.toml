@@ -4,6 +4,10 @@ version = "1.7.2"
 edition = "2021"
 publish = false
 
+[[bin]]
+name = "panel-core"
+path = "core/main.rs"
+
 [dependencies]
 base64 = "0.22"
 getrandom = "0.2"

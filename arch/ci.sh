@@ -4,7 +4,7 @@ pacman -Syu --noconfirm --needed rust curl polkit nftables iproute2 sing-box pys
 sing-box version
 useradd -m builder
 cd /home/builder
-cp -r /project/{arch,src,assets,installer} .
+cp -r /project/{arch,src,assets,installer,fonts} .
 chown -R builder:builder arch
 runuser -u builder -- bash -c 'cd arch && makepkg --noconfirm --cleanbuild'
 pacman -U --noconfirm arch/panel-vpn-*.pkg.tar.zst

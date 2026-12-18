@@ -54,14 +54,12 @@ fn split_guard(cfg: &mut Value, direct_off: bool) {
             }
         }
         if dest == "tunnel" || (dest == "direct" && direct_off) {
-            let mut reject = predicate.clone();
-            reject["inbound"] = json!("in");
-            reject["ip_cidr"] = json!(["2000::/3"]);
-            reject["action"] = json!("reject");
-            reject["no_drop"] = json!(true);
+            // A flat domain_suffix + ip_cidr is an OR in sing-box. Keep them
+            // separate so a matching domain can never reject IPv4 traffic.
+            let mut scope = json!({"inbound":"in","ip_cidr":["2000::/3"]});
             let mut conditions = vec![json!({"query_type":["AAAA"]})];
             if dest == "tunnel" {
-                reject["clash_mode"] = json!("IPv4");
+                scope["clash_mode"] = json!("IPv4");
                 conditions.push(json!({"clash_mode":"IPv4"}));
             }
             if route.is_some() {
@@ -71,7 +69,11 @@ fn split_guard(cfg: &mut Value, direct_off: bool) {
                 conditions
                     .push(json!({"type":"logical","mode":"or","rules":previous,"invert":true}));
             }
-            rules.push(reject);
+            let mut targets = vec![scope];
+            if route.is_some() {
+                targets.push(predicate.clone());
+            }
+            rules.push(json!({"type":"logical","mode":"and","rules":targets,"action":"reject","no_drop":true}));
             dns.push(json!({"type":"logical","mode":"and","rules":conditions,"action":"predefined","rcode":"NOERROR"}));
         }
         if let Some(r) = route {

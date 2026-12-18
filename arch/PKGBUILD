@@ -28,5 +28,7 @@ package() {
   install -Dm644 "$startdir/panel-vpn.desktop" "$pkgdir/usr/share/applications/panel-vpn.desktop"
   install -Dm644 "$startdir/panel-vpn.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/panel-vpn.svg"
   install -Dm644 "$startdir/../installer/TERMS.txt" "$pkgdir/usr/share/licenses/$pkgname/TERMS.txt"
+  install -Dm644 "$startdir"/../fonts/Inter-*.ttf -t "$pkgdir/usr/lib/panel-vpn/fonts/"
+  install -Dm644 "$startdir/../fonts/LICENSE.txt" "$pkgdir/usr/share/licenses/$pkgname/Inter.txt"
   install -Dm644 "$startdir/README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
 }

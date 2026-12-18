@@ -8,7 +8,7 @@ import tempfile
 import time
 from pathlib import Path
 from PySide6.QtCore import Qt, QProcess, QTimer, QSize, QLockFile, QStandardPaths
-from PySide6.QtGui import QIcon, QPainter, QColor, QPen, QFont
+from PySide6.QtGui import QFontDatabase, QIcon, QPainter, QColor, QPen, QFont
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout,
     QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QMessageBox, QPlainTextEdit,
@@ -42,6 +42,7 @@ QPushButton#nav:checked { background:#202022; color:white; }
 QPushButton#exit { color:#ff8585; background:transparent; }
 QPushButton:disabled, QComboBox:disabled, QCheckBox:disabled { color:#737378; }
 QComboBox { padding-right:22px; }
+QComboBox::down-arrow { image:none; width:0; height:0; }
 QComboBox::drop-down { border:0; width:24px; }
 QComboBox QAbstractItemView, QMenu { padding:5px; background:#1b1b1e; selection-background-color:#39393e; }
 QListWidget { outline:0; border:none; background:#101011; }
@@ -56,6 +57,14 @@ QScrollBar:vertical { width:7px; background:#141416; }
 QScrollBar::handle:vertical { border-radius:3px; background:#444449; min-height:20px; }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }
 """
+
+
+def theme(app):
+    app.setStyle("Fusion")
+    for path in (Path(__file__).parent / "fonts").glob("Inter-*.ttf"):
+        QFontDatabase.addApplicationFont(str(path))
+    app.setFont(QFont("Inter", 10))
+    app.setStyleSheet(STYLE)
 
 
 def encode(value):
@@ -111,10 +120,24 @@ def row(*items):
     return layout
 
 
+class Dropdown(QComboBox):
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(QPen(QColor("#a3a3aa"), 1.5, Qt.SolidLine, Qt.RoundCap))
+        x, y = self.width()-18, self.height()//2
+        p.drawLine(x-4, y-2, x, y+2)
+        p.drawLine(x, y+2, x+4, y-2)
+        p.end()
+
+
 def combo(items):
-    w = QComboBox()
+    w = Dropdown()
     w.addItems(items)
+    w.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
     w.setMinimumContentsLength(12)
+    w.setMinimumWidth(max(w.fontMetrics().horizontalAdvance(item) for item in items) + 60 if items else 180)
     return w
 
 
@@ -419,7 +442,7 @@ class Panel(QWidget):
 
     def use_preset(self, index):
         if index:
-            self.rules.update({"only": index <= 3, "selected": self.catalog["presets"][index-1][1]["selected"][:]})
+            self.rules.update({"only": self.catalog["presets"][index-1][1]["only"], "selected": self.catalog["presets"][index-1][1]["selected"][:]})
             self.kind.setCurrentIndex(int(self.rules["only"]))
             self.preset.setCurrentIndex(0)
             self.persist()
@@ -554,7 +577,7 @@ class Panel(QWidget):
         free = not self.core and not self.worker
         self.pick.clear()
         if profiles:
-            self.pick.addItems([self.description(i) for i in range(len(profiles))])
+            self.pick.addItems([p['label'] + '   ·   ' + ', '.join(f'Подписка {n}' if n else 'Вручную' for n in p['owners']) for p in profiles])
             self.pick.setCurrentIndex(self.state.get("selected", 0))
         else:
             self.pick.addItem("Серверы ещё не добавлены")
@@ -687,8 +710,7 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName("Panel")
     app.setDesktopFileName("panel-vpn")
-    app.setStyle("Fusion")
-    app.setStyleSheet(STYLE)
+    theme(app)
     app.setQuitOnLastWindowClosed(False)
     if os.geteuid() == 0:
         QMessageBox.warning(None, "Panel", "Запустите Panel от обычного пользователя.")

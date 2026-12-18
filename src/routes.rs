@@ -166,7 +166,7 @@ fn app_patterns(item: &Entry, patterns: &mut Vec<String>) {
 }
 
 #[cfg(target_os = "linux")]
-include!("../arch/src/apps.rs");
+include!("../arch/core/apps.rs");
 
 impl Rules {
     pub fn from_json(v: &Value) -> Self {
