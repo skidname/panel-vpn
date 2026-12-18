@@ -20,7 +20,16 @@ if compgen -G "/dev/dri/card*" >/dev/null; then
   export SEATD_VTBOUND=0
   seatd -g builder &
   sleep 1
-  runuser -u builder -- dbus-run-session -- bash arch/hypr_test.sh
+  # Hyprland needs an EGL-capable DRM device. Hosted runners may only
+  # support software XWayland. Distinguish an unavailable compositor from
+  # a failed Panel launch on a running compositor.
+  if runuser -u builder -- dbus-run-session -- bash arch/hypr_test.sh; then
+    echo 'Hyprland desktop verified'
+  else
+    status=$?
+    if [ "$status" != 77 ]; then exit "$status"; fi
+    echo '::warning::Hyprland could not initialize virtual DRM. Only the X11 and XWayland sessions were verified.'
+  fi
 else
   echo '::warning::Hyprland requires a DRM device. No virtual GPU is present on this runner.'
 fi
