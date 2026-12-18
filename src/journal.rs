@@ -367,7 +367,7 @@ impl Journal {
     }
     fn line(&self, serial: u64, line: &str) {
         let trace = self.debug();
-        if !(trace.enabled() && line.contains("dns: "))
+        if !(trace.enabled() && (line.contains("dns: ") || line.contains("INFO")))
             && ![
                 "connection to ",
                 "sniffed",

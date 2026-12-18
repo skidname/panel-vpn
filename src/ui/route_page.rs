@@ -38,7 +38,7 @@ pub(super) struct Editor {
     group: usize,
     popup: Option<(RouteAction, Instant)>,
     adding: bool,
-    logos: Option<Flags>,
+    pub(super) logos: Option<Flags>,
     pulse: Option<(usize, Instant)>,
     slide: Option<(f32, Instant)>,
 }
@@ -388,6 +388,8 @@ impl App {
         }
         let helper = if !self.message().is_empty() {
             self.message()
+        } else if self.editor.draft.zap.enabled && self.mode == Mode::Tun {
+            "Сначала применяются настройки вкладки «Запрет»."
         } else if self.editor.draft.only && self.editor.draft.selected.is_empty() {
             "Выберите, что пойдёт через VPN. Остальное напрямую."
         } else if self.mode != Mode::Tun && self.editor.draft.only {
@@ -772,7 +774,12 @@ impl App {
         let r = Rect(pad, y, w - 2. * pad - sw - 112., 36.);
         let n = self.editor.draft.selected.len();
         let text = if n == 0 && !self.editor.draft.only {
-            "Всё через VPN".to_string()
+            if self.editor.draft.zap.enabled {
+                "С учётом «Запрета»"
+            } else {
+                "Всё через VPN"
+            }
+            .to_string()
         } else {
             format!("Выбрано  {n}")
         };

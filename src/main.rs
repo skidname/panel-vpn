@@ -14,6 +14,7 @@ mod tray;
 mod typeface;
 mod ui;
 mod updates;
+mod zapret;
 use paint::Canvas;
 use std::result::Result::Ok;
 use std::{
@@ -389,6 +390,55 @@ unsafe fn edit_colors(dc: HDC, flags: isize) -> HBRUSH {
     SetDCBrushColor(dc, bg);
     GetStockObject(DC_BRUSH)
 }
+fn profile_lines(raw: &[u16], text: &mut Vec<u16>) {
+    for (i, &unit) in raw.iter().enumerate() {
+        if unit == 10 && i > 0 && raw[i - 1] == 13 {
+            continue;
+        }
+        text.push(if unit == 10 || unit == 13 {
+            0x2028
+        } else {
+            unit
+        });
+    }
+}
+
+// A native single-line password EDIT otherwise drops everything after the first
+// newline on paste. Preserve boundaries as one masked character per line break.
+unsafe fn paste_profiles(hwnd: HWND) {
+    use windows_sys::Win32::System::{DataExchange::*, Memory::*};
+    if OpenClipboard(hwnd) == 0 {
+        return;
+    }
+    let mem = GetClipboardData(13); // CF_UNICODETEXT
+    let mut text = zeroize::Zeroizing::new(Vec::<u16>::new());
+    if !mem.is_null() {
+        let ptr = GlobalLock(mem) as *const u16;
+        if !ptr.is_null() {
+            let raw = std::slice::from_raw_parts(ptr, (GlobalSize(mem) / 2).min(131074));
+            if let Some(end) = raw.iter().position(|&x| x == 0) {
+                profile_lines(&raw[..end], &mut text);
+            }
+            GlobalUnlock(mem);
+        }
+    }
+    CloseClipboard();
+    let (mut lo, mut hi) = (0u32, 0u32);
+    SendMessageW(
+        hwnd,
+        0xb0,
+        (&mut lo as *mut u32) as usize,
+        (&mut hi as *mut u32) as isize,
+    ); // EM_GETSEL
+    let left =
+        (GetWindowTextLengthW(hwnd).max(0) as usize).saturating_sub(hi.abs_diff(lo) as usize);
+    if text.is_empty() || left + text.len() > 65536 {
+        return;
+    }
+    text.push(0);
+    SendMessageW(hwnd, 0xc2, 1, text.as_ptr() as isize); // EM_REPLACESEL
+}
+
 unsafe extern "system" fn edit_proc(
     hwnd: HWND,
     m: u32,
@@ -399,6 +449,10 @@ unsafe extern "system" fn edit_proc(
 ) -> LRESULT {
     let flags = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     let managed = flags & EDIT_OWNED != 0;
+    if managed && (m == WM_PASTE || (m == WM_CHAR && wp == 22)) && flags & EDIT_SEARCH == 0 {
+        paste_profiles(hwnd);
+        return 0;
+    }
     if managed && flags & EDIT_SEARCH != 0 && matches!(m, WM_MOUSEMOVE | MOUSE_LEAVE) {
         if m == WM_MOUSEMOVE {
             TrackMouseEvent(&mut TRACKMOUSEEVENT {
@@ -700,7 +754,8 @@ unsafe fn run() {
     let reconnect = arg.as_deref() == Some(std::ffi::OsStr::new("--restart-connected"));
     let restarting = reconnect || arg.as_deref() == Some(std::ffi::OsStr::new("--restart"));
     let resume = arg.as_deref() == Some(std::ffi::OsStr::new("--resume-tun"));
-    let handoff = resume || arg.as_deref() == Some(std::ffi::OsStr::new("--elevated"));
+    let manual = arg.as_deref() == Some(std::ffi::OsStr::new("--resume-zapret"));
+    let handoff = resume || manual || arg.as_deref() == Some(std::ffi::OsStr::new("--elevated"));
     // An elevated successor or an explicit restart waits for the previous window to finish cleanup.
     let singleton = CreateMutexW(null(), 1, w!("Local\\LocalPanelSingle_3bc19c20"));
     if singleton.is_null()
@@ -823,7 +878,10 @@ unsafe fn run() {
     DwmSetWindowAttribute(hwnd, 33, (&round as *const i32).cast(), 4);
     let border: u32 = 0xfffffffe;
     DwmSetWindowAttribute(hwnd, 34, (&border as *const u32).cast(), 4);
-    if resume && engine::admin() {
+    if manual && engine::admin() {
+        a.action(Act::Tab(ui::ZAPRET));
+        a.action(Act::ZapManual);
+    } else if resume && engine::admin() {
         a.resume_tun();
     } else if reconnect {
         a.connect();
@@ -882,6 +940,7 @@ unsafe fn run() {
                     VK_PRIOR if a.searching() => Act::Prev,
                     0x4b if ctrl => Act::Tab(1),
                     0x49 if ctrl => Act::Import,
+                    0x34 if ctrl => Act::Tab(ui::ZAPRET),
                     0x31..=0x33 if ctrl => Act::Tab((key - 0x31) as usize),
                     0x41 if ctrl && msg.hwnd == a.edit => {
                         SendMessageW(a.edit, 0xb1, 0, -1);
@@ -939,6 +998,38 @@ mod tests {
     fn window_icon() {
         unsafe {
             assert!(!LoadIconW(GetModuleHandleW(null()), 101usize as *const u16).is_null());
+        }
+    }
+    #[test]
+    fn masked_edit_keeps_all_pasted_links() {
+        let text="vless://test@1.2.3.4:443#First\r\nvless://test@1.2.3.5:443#Second\nvless://test@1.2.3.6:443#Third";
+        let mut lines = Vec::new();
+        profile_lines(&text.encode_utf16().collect::<Vec<_>>(), &mut lines);
+        lines.push(0);
+        unsafe {
+            let edit = CreateWindowExW(
+                0,
+                w!("EDIT"),
+                w!(""),
+                WS_POPUP | ES_AUTOHSCROLL as u32,
+                0,
+                0,
+                240,
+                40,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                null_mut(),
+            );
+            assert!(!edit.is_null());
+            SendMessageW(edit, 0xcc, 0x25cf, 0); // EM_SETPASSWORDCHAR
+            SendMessageW(edit, 0xc2, 1, lines.as_ptr() as isize);
+            let mut raw = vec![0u16; lines.len()];
+            let n = GetWindowTextW(edit, raw.as_mut_ptr(), raw.len() as i32);
+            DestroyWindow(edit);
+            let input = String::from_utf16_lossy(&raw[..n as usize]).replace('\u{2028}', "\n");
+            let result = profiles::merge(&serde_json::Value::Null, Some(&input)).unwrap();
+            assert_eq!(result["profiles"].as_array().unwrap().len(), 3);
         }
     }
     #[test]

@@ -1,3 +1,5 @@
+mod startup;
+mod xray;
 use crate::{
     journal::Journal,
     profiles::{dir, load, save, wide, R},
@@ -12,13 +14,14 @@ use std::{
     path::PathBuf,
     process::{Child, Command, Stdio},
     ptr::{null, null_mut},
-    sync::mpsc::Sender,
+    sync::{atomic::AtomicBool, mpsc::Sender},
     thread,
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::*, Networking::WinInet::*, System::JobObjects::*, UI::Shell::IsUserAnAdmin,
 };
+pub use xray::Kernel;
 
 const PROXY: &str = "Не удалось переключить системный прокси";
 const FAIL: &str = "Не удалось запустить ядро. Проверьте профиль и режим";
@@ -127,9 +130,34 @@ fn enable_proxy(port: u16) -> R<()> {
  }
     Ok(())
 }
+pub(crate) fn process_job() -> R<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::FromRawHandle;
+    unsafe {
+        let j = CreateJobObjectW(null(), null());
+        if j.is_null() {
+            return Err(FAIL);
+        }
+        let mut lim: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
+        lim.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if SetInformationJobObject(
+            j,
+            JobObjectExtendedLimitInformation,
+            (&lim as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        ) == 0
+        {
+            CloseHandle(j);
+            return Err(FAIL);
+        }
+
+        Ok(std::os::windows::io::OwnedHandle::from_raw_handle(j))
+    }
+}
 pub struct Core {
+    xray: Option<xray::Runtime>,
+    zap: Option<crate::zapret::Runtime>,
     child: Child,
-    job: HANDLE,
+    _job: std::os::windows::io::OwnedHandle,
     pub port: u16,
     control: Controller,
     proxy: bool,
@@ -140,11 +168,10 @@ impl Drop for Core {
         if self.proxy {
             let _ = restore();
         }
+        drop(self.zap.take());
+        drop(self.xray.take());
         let _ = self.child.kill();
         let _ = self.child.wait();
-        unsafe {
-            CloseHandle(self.job);
-        }
     }
 }
 fn listen() -> R<TcpListener> {
@@ -290,7 +317,7 @@ fn controller_request(
 ) -> Option<BufReader<TcpStream>> {
     let mut sock = TcpStream::connect_timeout(
         &SocketAddr::from(([127, 0, 0, 1], port)),
-        Duration::from_millis(if path == "/version" { 20 } else { 300 }),
+        Duration::from_millis(300),
     )
     .ok()?;
     sock.set_read_timeout(Some(Duration::from_secs(8))).ok()?;
@@ -502,6 +529,7 @@ impl Core {
         exe: PathBuf,
         profiles: &[Value],
         locate: &[bool],
+        kernel: Kernel,
     ) -> R<(Self, Vec<Option<u16>>)> {
         if profiles.is_empty() {
             return Err(FAIL);
@@ -519,21 +547,46 @@ impl Core {
             .iter()
             .map(|r| r.as_ref()?.local_addr().ok().map(|a| a.port()))
             .collect();
-        let core = Self::launch(exe, None, |port, ctrl, key| {
-            let mut cfg = probe_config(profiles, port, ctrl, key);
-            prepare_probes(&mut cfg);
-            for (i, p) in ports.iter().enumerate() {
-                if let Some(p) = p {
-                    add_trace_route(&mut cfg, *p, &format!("probe{i}"));
+        let core = Self::launch(
+            exe,
+            None,
+            None,
+            kernel,
+            &AtomicBool::new(false),
+            |port, ctrl, key| {
+                let mut cfg = probe_config(profiles, port, ctrl, key);
+                prepare_probes(&mut cfg);
+                for (i, p) in ports.iter().enumerate() {
+                    if let Some(p) = p {
+                        add_trace_route(&mut cfg, *p, &format!("probe{i}"));
+                    }
                 }
-            }
-            drop(reservations);
-            Ok(cfg)
-        })?;
+                drop(reservations);
+                Ok(cfg)
+            },
+        )?;
         Ok((core, ports))
     }
+    pub fn zap_running(&self) -> bool {
+        self.zap.is_some()
+    }
+    pub fn zap_lost(&mut self) -> bool {
+        if self.zap.as_mut().is_some_and(|s| !s.running()) {
+            self.zap.take();
+            return true;
+        }
+        false
+    }
+    pub fn kernel(&self) -> Kernel {
+        if self.xray.is_some() {
+            Kernel::Xray
+        } else {
+            Kernel::SingBox
+        }
+    }
     pub fn alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        self.xray.as_mut().is_none_or(xray::Runtime::running)
+            && matches!(self.child.try_wait(), Ok(None))
     }
     pub fn close(mut self) -> R<()> {
         if self.proxy {
@@ -546,40 +599,50 @@ impl Core {
         exe: PathBuf,
         profile: &Value,
         mode: Mode,
+        kernel: Kernel,
         serial: u64,
         tx: Sender<Sample>,
         journal: Journal,
         latency_window: Option<usize>,
         locate: Option<crate::country::ExitProbe>,
         routes: &crate::routes::Rules,
+        cancel: &AtomicBool,
     ) -> R<Self> {
         if mode == Mode::Tun && !admin() {
             return Err("Для TUN откройте приложение от имени администратора");
         }
-        let full_tun = mode == Mode::Tun && routes.selected.is_empty();
+        let zap = (mode == Mode::Tun && routes.zap.enabled).then_some(routes.zap);
+        let full_tun = mode == Mode::Tun && routes.selected.is_empty() && zap.is_none();
         let started = Instant::now();
         journal.debug().event(format_args!(
             "s={serial} core.start mode={mode:?} full_tun={full_tun} admin={}",
             admin()
         ));
-        let mut core = Self::launch(exe, Some((journal.clone(), serial)), |port, ctrl, key| {
-            let mut cfg = config(&profile["out"], mode, port, ctrl, key);
-            let endpoint = prepare_endpoint(&mut cfg);
-            journal.debug().event(format_args!(
-                "s={serial} endpoint.ready={} elapsed_ms={}",
-                endpoint.is_ok(),
-                started.elapsed().as_millis()
-            ));
-            endpoint?;
-            routes.apply(&mut cfg);
-            if full_tun {
-                full_tun_guard(&mut cfg);
-            }
-            if mode == Mode::Tun && locate.is_some() {
-                add_trace_route(&mut cfg, port, "tunnel");
-            }
-            Ok(cfg)
-        })?;
+        let mut core = Self::launch(
+            exe,
+            Some((journal.clone(), serial)),
+            zap,
+            kernel,
+            cancel,
+            |port, ctrl, key| {
+                let mut cfg = config(&profile["out"], mode, port, ctrl, key);
+                let endpoint = prepare_endpoint(&mut cfg);
+                journal.debug().event(format_args!(
+                    "s={serial} endpoint.ready={} elapsed_ms={}",
+                    endpoint.is_ok(),
+                    started.elapsed().as_millis()
+                ));
+                endpoint?;
+                routes.apply(&mut cfg);
+                if full_tun {
+                    full_tun_guard(&mut cfg);
+                }
+                if mode == Mode::Tun && locate.is_some() {
+                    add_trace_route(&mut cfg, port, "tunnel");
+                }
+                Ok(cfg)
+            },
+        )?;
         journal.debug().event(format_args!(
             "s={serial} core.ready elapsed_ms={}",
             started.elapsed().as_millis()
@@ -618,6 +681,9 @@ impl Core {
     fn launch(
         exe: PathBuf,
         log: Option<(Journal, u64)>,
+        zap: Option<crate::zapret::Settings>,
+        kernel: Kernel,
+        cancel: &AtomicBool,
         build: impl FnOnce(u16, u16, &str) -> R<Value>,
     ) -> R<Self> {
         if !exe.is_file() {
@@ -630,26 +696,16 @@ impl Core {
         let mut bytes = [0u8; 32];
         getrandom::getrandom(&mut bytes).map_err(|_| FAIL)?;
         let key = URL_SAFE_NO_PAD.encode(bytes);
-        let cfg = build(port, ctrl, &key)?;
-        let job = unsafe {
-            let j = CreateJobObjectW(null(), null());
-            if j.is_null() {
-                return Err(FAIL);
-            }
-            let mut lim: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
-            lim.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            if SetInformationJobObject(
-                j,
-                JobObjectExtendedLimitInformation,
-                (&lim as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            ) == 0
-            {
-                CloseHandle(j);
-                return Err(FAIL);
-            }
-            j
-        };
+        let mut cfg = build(port, ctrl, &key)?;
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(startup::CANCELLED);
+        }
+        let tun = cfg["inbounds"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|inbound| inbound["type"] == "tun"));
+        let started = Instant::now();
+        let job = process_job()?;
+        let handle = job.as_raw_handle();
         let spawn = Command::new(&exe)
             .current_dir(exe.parent().unwrap())
             .args(["run", "-c", "stdin"])
@@ -669,14 +725,14 @@ impl Core {
                     e.raw_os_error()
                 ));
             }
-            unsafe {
-                CloseHandle(job);
-            }
+
             FAIL
         })?;
         let mut core = Self {
+            zap: None,
+            xray: None,
             child,
-            job,
+            _job: job,
             port,
             control: Controller {
                 port: ctrl,
@@ -684,7 +740,7 @@ impl Core {
             },
             proxy: false,
         };
-        if unsafe { AssignProcessToJobObject(job, core.child.as_raw_handle()) } == 0 {
+        if unsafe { AssignProcessToJobObject(handle, core.child.as_raw_handle()) } == 0 {
             let err = unsafe { GetLastError() };
             if let Some((journal, serial)) = &log {
                 journal
@@ -693,9 +749,46 @@ impl Core {
             }
             return Err(FAIL);
         }
-        if let Some((journal, serial)) = log {
+        if let Some((journal, serial)) = log.clone() {
+            journal.debug().event(format_args!(
+                "s={serial} core.spawned elapsed_ms={}",
+                started.elapsed().as_millis()
+            ));
             let stderr = core.child.stderr.take().ok_or(FAIL)?;
             thread::spawn(move || journal.read(serial, stderr));
+        }
+        // sing-box is still waiting for its config on stdin. No direct
+        // exception is installed if the companion cannot start.
+        if let Some(settings) = zap {
+            let root = exe.with_file_name("zapret");
+            let result = crate::zapret::Runtime::start(&root, settings, Some(&cfg), handle);
+            if let Some((journal, serial)) = &log {
+                journal.debug().event(format_args!(
+                    "s={serial} zapret.start ok={}",
+                    result.is_ok()
+                ));
+            }
+            core.zap = Some(result?);
+            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(startup::CANCELLED);
+            }
+        }
+        if kernel == Kernel::Xray {
+            let xr = xray::Runtime::start(
+                exe.with_file_name("xray.exe"),
+                &mut cfg,
+                tun,
+                handle,
+                cancel,
+            );
+            if let Some((journal, serial)) = &log {
+                journal.debug().event(format_args!(
+                    "s={serial} xray.start ok={} active={}",
+                    xr.is_ok(),
+                    matches!(xr, Ok(Some(_)))
+                ));
+            }
+            core.xray = xr?;
         }
         drop(first);
         drop(second);
@@ -706,17 +799,26 @@ impl Core {
                 .take()
                 .ok_or(FAIL)?
                 .write_all(&bytes)
-                .map_err(|_| FAIL)?;
+                .map_err(|e| {
+                    if let Some((journal, serial)) = &log {
+                        journal.debug().event(format_args!(
+                            "s={serial} core.config_failed os_error={:?}",
+                            e.raw_os_error()
+                        ));
+                    }
+                    FAIL
+                })?;
         }
-        let now = Instant::now();
-        loop {
-            if !core.alive() || now.elapsed() > Duration::from_secs(9) {
-                return Err(FAIL);
-            }
-            if request(ctrl, &key, "/version").is_some() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(8));
+        if let Some((journal, serial)) = &log {
+            journal.debug().event(format_args!(
+                "s={serial} core.config_sent tun={tun} find_process={} elapsed_ms={}",
+                cfg["route"]["find_process"] == true,
+                started.elapsed().as_millis()
+            ));
+        }
+        startup::wait(&mut core.child, &core.control, log.as_ref(), cancel, tun)?;
+        if core.zap_lost() {
+            return Err("«Запрет» остановился при запуске. Проверьте WinDivert");
         }
         Ok(core)
     }
@@ -813,7 +915,7 @@ mod tests {
         }
         let exe = PathBuf::from(std::env::var_os("PANEL_TEST_CORE").unwrap());
         let profiles = [responder(40), responder(550), json!({"type":"block"})];
-        let (client, _) = Core::probes(exe, &profiles, &[]).unwrap();
+        let (client, _) = Core::probes(exe, &profiles, &[], Kernel::SingBox).unwrap();
         let url = CHECK_URL;
         let a = client.control.check("probe0", url);
         let b = client.control.check("probe1", url);
@@ -836,6 +938,56 @@ mod tests {
         assert_eq!(rules[3]["clash_mode"], "IPv4");
         assert_eq!(rules[3]["ip_version"], 6);
         assert_eq!(rules[3]["inbound"], "in");
+        check_config(&cfg);
+    }
+
+    #[test]
+    #[ignore = "requires PANEL_TEST_CORE"]
+    fn split_tun_with_one_rule_and_reality_passes_core_check() {
+        let out = json!({
+            "type":"vless", "tag":"tunnel", "server":"192.0.2.1", "server_port":443,
+            "uuid":"00000000-0000-4000-8000-000000000001",
+            "tls":{"enabled":true, "server_name":"example.test",
+                "utls":{"enabled":true,"fingerprint":"chrome"},
+                "reality":{"enabled":true,"public_key":URL_SAFE_NO_PAD.encode([37u8;32]),"short_id":"abcd"}}
+        });
+        for by_app in [true, false] {
+            let mut cfg = config(&out, Mode::Tun, 19900, 19901, "test");
+            let mut rules = crate::routes::Rules {
+                only: true,
+                ..Default::default()
+            };
+            if by_app {
+                rules.set(0, true);
+            } else {
+                rules.add("example.test").unwrap();
+            }
+            assert_eq!(rules.selected.len(), 1);
+            rules.apply(&mut cfg);
+            assert_eq!(cfg["route"]["final"], "direct");
+            check_config(&cfg);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires PANEL_TEST_CORE"]
+    fn zapret_profiles_pass_core_check() {
+        let out = json!({"type":"socks","tag":"tunnel","server":"127.0.0.1","server_port":1080});
+        for policy in [None, Some(true), Some(false)] {
+            let mut cfg = config(&out, Mode::Tun, 19900, 19901, "test");
+            let mut routes = crate::routes::Rules::default();
+            if let Some(only) = policy {
+                routes.only = only;
+                routes.set(0, true);
+            }
+            routes.zap.enabled = true;
+            routes.apply(&mut cfg);
+            add_trace_route(&mut cfg, 19902, "tunnel");
+            check_config(&cfg);
+        }
+    }
+
+    fn check_config(cfg: &Value) {
         let mut child = Command::new(std::env::var_os("PANEL_TEST_CORE").unwrap())
             .args(["check", "-c", "stdin"])
             .creation_flags(0x08000000)
@@ -869,7 +1021,7 @@ mod tests {
         let log = Journal::default();
         log.debug().start().unwrap();
         let exe = PathBuf::from(std::env::var_os("PANEL_TEST_CORE").unwrap());
-        let core=Core::launch(exe,Some((log.clone(),1)),|port,ctrl,key|{
+        let core=Core::launch(exe,Some((log.clone(),1)),None,Kernel::SingBox,&AtomicBool::new(false),|port,ctrl,key|{
             let mut cfg=config(&json!({"type":"direct","tag":"tunnel"}),Mode::Tun,port,ctrl,key);
             full_tun_guard(&mut cfg);
             cfg["inbounds"]=json!([{"type":"direct","network":"udp","tag":"in","listen":"127.0.0.1","listen_port":addr.port()}]);

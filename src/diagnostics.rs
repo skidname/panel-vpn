@@ -109,7 +109,7 @@ fn windows_build() -> Option<u32> {
 
 fn header() -> String {
     format!(
-        "{} log.start panel={} utc={} arch={} windows_build={} admin={}\r\n",
+        "{} log.start panel={} utc={} arch={} windows_build={} admin={} startup_check=2\r\n",
         clock(false),
         crate::updates::VERSION,
         clock(true),
@@ -284,6 +284,22 @@ impl DebugLog {
             return;
         }
         let id = conn.unwrap_or(0);
+        if level.starts_with("INFO") {
+            let stage = if msg.starts_with("network: updated default interface") {
+                Some("default_interface")
+            } else if msg.starts_with("inbound/tun[") && msg.contains("started") {
+                Some("tun_started")
+            } else if msg.starts_with("clash-api: restful api listening") {
+                Some("controller_listening")
+            } else if msg.starts_with("sing-box started") {
+                Some("started")
+            } else {
+                None
+            };
+            if let Some(stage) = stage {
+                self.event(format_args!("s={serial} core.stage={stage}"));
+            }
+        }
         if level.starts_with("ERROR")
             || level.starts_with("FATAL")
             || level.starts_with("PANIC")
@@ -427,6 +443,20 @@ fn reason(raw: &str) -> &'static str {
         } else {
             "cert_other"
         }
+    } else if line.contains("access is denied")
+        || line.contains("permission denied")
+        || line.contains("отказано в доступе")
+    {
+        "permission_denied"
+    } else if line.contains("address already in use") || line.contains("only one usage") {
+        "address_in_use"
+    } else if line.contains("wintun")
+        || line.contains("tun device")
+        || line.contains("tun interface")
+    {
+        "tun_adapter"
+    } else if line.contains("decode config") || line.contains("initialize outbound") {
+        "configuration"
     } else if line.contains("reality verification") {
         "reality_verification"
     } else if line.contains("deadline exceeded")
@@ -463,7 +493,10 @@ mod tests {
         let file = dir.join(LOG);
         let journal = crate::journal::Journal::default();
         let debug = journal.debug();
-        let raw = "DEBUG[0001] [12 1ms] dns: exchange www.google.com. IN AAAA\n\
+        let raw = "INFO[0000] network: updated default interface PrivateNetwork, index 8\n\
+            INFO[0000] clash-api: restful api listening at 127.0.0.1:55333\n\
+            INFO[0000] sing-box started (0.18s)\n\
+            DEBUG[0001] [12 1ms] dns: exchange www.google.com. IN AAAA\n\
             DEBUG[0001] [12 1ms] dns: match[1] => evaluate(remote)\n\
             DEBUG[0001] [12 1ms] dns: match[4] => route(backup)\n\
             ERROR[0001] [12 25ms] dns: exchange failed for www.google.com. IN AAAA: Post \"https://1.0.0.1/dns-query\": tls: failed to verify certificate: x509: certificate signed by unknown authority\n\
@@ -483,6 +516,9 @@ mod tests {
         let log = fs::read_to_string(&file).unwrap();
         for token in [
             "log.start",
+            "core.stage=default_interface",
+            "core.stage=controller_listening",
+            "core.stage=started",
             "utc=",
             "s=7 id=12",
             "dns.route=primary",
@@ -502,6 +538,7 @@ mod tests {
         assert_eq!(log.matches(&label).count(), 2);
         for secret in [
             "private",
+            "55333",
             "hidden",
             "203.0.113",
             "fakekey",

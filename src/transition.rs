@@ -446,6 +446,79 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "generate local screenshots without opening or connecting the application"]
+    fn preview_zapret() {
+        unsafe {
+            let mut token = 0;
+            let input = GdiplusStartupInput {
+                GdiplusVersion: 1,
+                SuppressExternalCodecs: 1,
+                ..zeroed()
+            };
+            assert_eq!(GdiplusStartup(&mut token, &input, null_mut()), 0);
+            {
+                for (file, small, dark) in [
+                    ("zapret-small", true, true),
+                    ("zapret-wide", false, true),
+                    ("zapret-light", true, false),
+                    ("import-small", true, true),
+                    ("xray-settings", true, true),
+                    ("xray-wide", false, true),
+                    ("source-compact", true, true),
+                    ("source-wide", false, true),
+                    ("source-picker", false, true),
+                ] {
+                    if file.starts_with("source") {
+                        let rows=(0..23).map(|i|serde_json::json!({"label":if i%2==0{"Berlin"}else{"Stockholm"},"owners":[i%2+1],"out":{"type":if i==0{"shadowsocks"}else{"vless"},"plugin":if i==0{Some("v2ray-plugin")}else{None}}})).collect::<Vec<_>>();
+                        profiles::save("profiles.dat",&serde_json::json!({"sources":["https://north.example/1","https://west.example/2"],"profiles":rows})).unwrap();
+                    }
+                    let mut app = App::new();
+                    app.dark = dark;
+                    app.small = small;
+                    app.motion = false;
+                    if file.starts_with("xray") {
+                        app.action(Act::Settings);
+                        app.action(Act::Kernel(crate::engine::Kernel::Xray));
+                    } else if file == "source-picker" {
+                        app.action(Act::ShowServers);
+                    } else if file.starts_with("source") {
+                        app.action(Act::Tab(1));
+                    } else if file.starts_with("import") {
+                        app.action(Act::Import);
+                    } else {
+                        app.action(Act::Tab(ui::ZAPRET));
+                        app.action(Act::ZapSwitch);
+                    }
+                    let (w, h) = app.size();
+                    let rect = RECT {
+                        left: 0,
+                        top: 0,
+                        right: w as i32,
+                        bottom: h as i32,
+                    };
+                    let surface = Surface::new(rect, rect).unwrap();
+                    {
+                        let c = Canvas::new(surface.mem.dc, dark, 1.);
+                        app.draw(&c);
+                    }
+                    GdiFlush();
+                    for i in 0..(w * h) as usize {
+                        *surface.pixels.add(i) |= 0xff000000;
+                    }
+                    let enc =
+                        windows_sys::core::GUID::from_u128(0x557cf406_1a04_11d3_9a73_0000f81ef32e);
+                    let path = profiles::wide(&format!("target\\{file}.png"));
+                    assert_eq!(
+                        GdipSaveImageToFile(surface.image.cast(), path.as_ptr(), &enc, null()),
+                        0
+                    );
+                }
+            }
+            GdiplusShutdown(token);
+        }
+    }
+
+    #[test]
     fn size_frames_are_centered_and_reach_both_endpoints() {
         let a = RECT {
             left: 600,

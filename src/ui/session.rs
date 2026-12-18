@@ -154,14 +154,21 @@ impl App {
         let Rect(x, y, w, h) = bounds;
         let (mx, my) = (x + w * 0.5, y + h * 0.5);
         let hot = self.heat(Act::Main);
-        let pressed = self.press == Some(Act::Main) && !self.busy;
         let success = self.verified.filter(|_| self.finishing(0.));
         let done = success.map(|v| v.at.elapsed().as_secs_f32());
         let loading = self.progress.map(|p| p.elapsed());
+        let cancel = self.starting_tun() && (!self.motion || loading.is_some_and(|age| age >= 1.5));
+        let pressed = self.press == Some(Act::Main) && (!self.busy || cancel);
         let stop = self.active() && loading.is_none();
         let empty = self.count() == 0;
         let title = if empty {
             "Вставить ссылку"
+        } else if cancel {
+            if self.cancel_start.load(Ordering::Acquire) {
+                "Отмена…"
+            } else {
+                "Отменить"
+            }
         } else if stop {
             "Отключить"
         } else if self.busy && !self.connecting() {
@@ -173,10 +180,12 @@ impl App {
         let shrink = if let Some(t) = done {
             1. - ease((t - 0.69) / 0.27)
         } else if let Some(age) = loading {
-            if self.motion {
-                ease(age / 0.24)
+            let t = if cancel { age - 1.5 } else { age };
+            let amount = if self.motion { ease(t / 0.24) } else { 1. };
+            if cancel {
+                1. - amount
             } else {
-                1.
+                amount
             }
         } else {
             0.

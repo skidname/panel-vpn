@@ -334,6 +334,39 @@ fn transport(t: &str, host: &str, path: &str, service: &str) -> Option<Option<Va
         _ => return None,
     })
 }
+// Only accept the built-in SIP003 WebSocket implementation. A subscription
+// must never select an external program, local path, CA file or script.
+fn ss_plugin(out: &mut Value, spec: &str, options: Option<&str>) -> Option<()> {
+    let (plugin, inline) = spec.split_once(';').unwrap_or((spec, ""));
+    if plugin.is_empty() {
+        return options.is_none().then_some(());
+    }
+    if !matches!(plugin, "v2ray-plugin" | "xray-plugin") {
+        return None;
+    }
+    let options = options.unwrap_or(inline);
+    if options.len() > 4096 || options.chars().any(|c| c.is_control() || c == '\\') {
+        return None;
+    }
+    let mut keys = std::collections::HashSet::new();
+    for token in options.split(';').filter(|s| !s.is_empty()) {
+        let (key, value) = token.split_once('=').unwrap_or((token, ""));
+        if !keys.insert(key) {
+            return None;
+        }
+        match key {
+            "mode" if value == "websocket" => (),
+            "tls" if value.is_empty() => (),
+            "host" if !value.is_empty() && !value.contains(['/', ' ']) => (),
+            "path" if value.starts_with('/') => (),
+            "mux" if value.is_empty() || value.parse::<u16>().is_ok() => (),
+            _ => return None,
+        }
+    }
+    out["plugin"] = json!("v2ray-plugin");
+    out["plugin_opts"] = json!(options);
+    Some(())
+}
 fn parse_uri(s: &str, i: usize) -> Option<Value> {
     if let Some(b) = s.strip_prefix("vmess://") {
         let v: Value = serde_json::from_str(&decode(b.split('#').next()?)?).ok()?;
@@ -405,8 +438,16 @@ fn parse_uri(s: &str, i: usize) -> Option<Value> {
             }
         }
         "shadowsocks" => {
-            if !q("plugin").is_empty() {
+            ss_plugin(
+                &mut out,
+                q("plugin"),
+                p.get("plugin-opts").map(|v| v.as_ref()),
+            )?;
+            if !out["plugin"].is_null() && !matches!(q("security"), "" | "none") {
                 return None;
+            }
+            if matches!(q("uot"), "1" | "true" | "2") {
+                out["udp_over_tcp"] = json!(true);
             }
             let auth = match u.password() {
                 Some(pass) => format!("{username}:{}", pct(pass)),
@@ -490,8 +531,21 @@ fn json_profile(v: &Value, i: usize) -> Option<Value> {
         "socks" | "http" => &[],
         _ => return None,
     };
-    if !v["plugin"].is_null() || !v["detour"].is_null() {
+    if !v["detour"].is_null() || !v["plugin"].is_null() && kind != "shadowsocks" {
         return None;
+    }
+    if kind == "shadowsocks" {
+        if let Some(plugin) = v.get("plugin").filter(|p| !p.is_null()) {
+            ss_plugin(&mut out, plugin.as_str()?, v["plugin_opts"].as_str())?;
+        }
+        let udp = &v["udp_over_tcp"];
+        if udp == true || udp["enabled"] == true {
+            out["udp_over_tcp"] = match udp["version"].as_u64() {
+                Some(version @ (1 | 2)) => json!({"enabled":true,"version":version}),
+                None => json!(true),
+                _ => return None,
+            };
+        }
     }
     for &field in required {
         let val = v[field].as_str()?;
@@ -637,25 +691,37 @@ fn parse_body(text: &str) -> R<(Vec<Value>, usize)> {
     }
     Ok((result, skipped))
 }
-pub fn import(text: &str) -> R<Value> {
-    let t = text.trim();
-    if t.is_empty() || t.len() > 65536 {
-        return Err(PARSE);
-    }
-    let source = if t.starts_with("https://") { t } else { "" };
-    let fetched;
-    let body = if source.is_empty() {
-        t
-    } else {
-        fetched = Zeroizing::new(get_https(&Url::parse(t).map_err(|_| PARSE)?, LIMIT)?);
-        &fetched
-    };
-    let (profiles, skipped) = parse_body(body)?;
-    Ok(json!({"source":source,"profiles":profiles,"skipped":skipped}))
+mod batch;
+pub use batch::{has_subscriptions, merge, remap};
+#[cfg(test)]
+fn import(text: &str) -> R<Value> {
+    merge(&Value::Null, Some(text))
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ss_websocket_preserves_plugin_tls_uot_and_multi_user_password() {
+        let auth = URL_SAFE_NO_PAD.encode("2022-blake3-aes-256-gcm:first:second");
+        let text=format!("ss://{auth}@ss.example:443/?plugin=v2ray-plugin%3Bmode%3Dwebsocket%3Btls%3Bhost%3Dcdn.example%3Bpath%3D%2Fws%3Bmux%3D0&uot=1#SS");
+        let v = parse_uri(&text, 0).unwrap();
+        let out = &v["out"];
+        assert_eq!(out["password"], "first:second");
+        assert_eq!(out["plugin"], "v2ray-plugin");
+        assert_eq!(
+            out["plugin_opts"],
+            "mode=websocket;tls;host=cdn.example;path=/ws;mux=0"
+        );
+        assert_eq!(out["udp_over_tcp"], true);
+        assert_eq!(json_profile(out, 0).unwrap()["out"], *out);
+        for bad in [
+            "other.exe",
+            "v2ray-plugin%3Bcert%3Dlocal",
+            "v2ray-plugin%3Bskip-cert-verify",
+        ] {
+            assert!(parse_uri(&text.replace("v2ray-plugin", bad), 0).is_none());
+        }
+    }
     #[test]
     fn storage_locations() {
         for value in [

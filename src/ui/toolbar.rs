@@ -169,7 +169,7 @@ mod tests {
         for w in 432..=1000 {
             let t = (w - 432) as f32 / 568.;
             a.viewport = Some((w as f32, 602. + 46. * t));
-            let tabs = a.tab_rect(2);
+            let tabs = a.tab_rect(ZAPRET);
             let first = a.tool_rect(0);
             let last = a.tool_rect(3);
             let minimize = a.tool_rect(4);
@@ -198,7 +198,7 @@ mod tests {
         for mini in [false, true] {
             a.small = mini;
             a.hits.clear();
-            for id in 0..3 {
+            for id in [0,1,2,ZAPRET] {
                 a.hits.push((a.tab_rect(id), Act::Tab(id)));
             }
             for (i, (act, _)) in ITEMS.into_iter().enumerate() {

@@ -1,5 +1,5 @@
 #ifndef Version
-  #define Version "1.6.2"
+  #define Version "1.7.0"
 #endif
 #ifndef Payload
   #define Payload "..\dist\payload"
@@ -60,7 +60,7 @@ LicenseAccepted=Я принимаю условия использования
 LicenseNotAccepted=Я не принимаю условия
 WizardSelectDir=Папка программы
 SelectDirDesc=Куда установить приложение?
-SelectDirLabel3=В эту папку будут установлены приложение, ядро sing-box и необходимые библиотеки.
+SelectDirLabel3=В эту папку будут установлены Panel и компоненты для подключения.
 SelectDirBrowseLabel=Оставьте предложенный путь или нажмите «Обзор», чтобы выбрать другую папку.
 FinishedHeadingLabel=Panel установлен
 FinishedLabelNoIcons=Приложение готово к запуску.
@@ -71,6 +71,8 @@ Name: "desktopicon"; Description: "Создать ярлык на рабочем
 
 [Files]
 Source: "{#Payload}\Panel.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Payload}\zapret\*"; DestDir: "{app}\zapret"; Flags: ignoreversion recursesubdirs
+Source: "{#Payload}\xray.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Payload}\sing-box.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Payload}\libcronet.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Payload}\README.md"; DestDir: "{app}"; Flags: ignoreversion

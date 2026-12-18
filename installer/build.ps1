@@ -21,6 +21,8 @@ try {
     $Cache = (New-Item -ItemType Directory -Force -Path $Cache).FullName
     $SetupPackage = Get-VerifiedPackage 'tools.innosetup.7.1.1.zip' 'https://api.nuget.org/v3-flatcontainer/tools.innosetup/7.1.1/tools.innosetup.7.1.1.nupkg' '116cc1548c861f2f9bb9aef9b3017ed834e49804b6435853a8b6ba2e8f76ba67'
     $CorePackage = Get-VerifiedPackage 'sing-box-1.14.9.zip' 'https://github.com/SagerNet/sing-box/releases/download/v1.14.9/sing-box-1.14.9-windows-amd64.zip' '51fe912f6b357aca1863a747e9e521603c922fdc1557eecbef5f1271186c76f1'
+    $XrayPackage = Get-VerifiedPackage 'Xray-windows-64-v26.11.9.zip' 'https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-windows-64.zip' '1262522266337b824f07beb8e1375786b437683b3890105469088f8e17e0a69d'
+    $ZapPackage = Get-VerifiedPackage 'zapret-discord-youtube-2.0.0.zip' 'https://github.com/Flowseal/zapret-discord-youtube/releases/download/2.0.0/zapret-discord-youtube-2.0.0.zip' 'd684dd566ff286a4c4fc5615e06455058859f01e98142e2853468a9509ac3d70'
     $GPL = Get-VerifiedPackage 'GPL-3.0.txt' 'https://www.gnu.org/licenses/gpl-3.0.txt' '3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986'
     $Tools = Join-Path $Cache 'innocompiler'
     Expand-Archive -LiteralPath $SetupPackage -DestinationPath $Tools -Force
@@ -38,6 +40,27 @@ try {
     if ($Version -notmatch '^\d+\.\d+\.\d+$') {throw 'Unexpected application version'}
     $Stage = (New-Item -ItemType Directory -Path (Join-Path $Cache ([guid]::NewGuid().ToString('N')))).FullName
     $Licenses = (New-Item -ItemType Directory -Path (Join-Path $Stage 'licenses')).FullName
+    # Take only the reviewed runtime files. No service installers, command
+    # scripts, update tools or general-purpose interception lists.
+    $XrayArchive = [IO.Compression.ZipFile]::OpenRead($XrayPackage)
+    try {
+        [IO.Compression.ZipFileExtensions]::ExtractToFile($XrayArchive.GetEntry('xray.exe'), (Join-Path $Stage 'xray.exe'))
+        [IO.Compression.ZipFileExtensions]::ExtractToFile($XrayArchive.GetEntry('LICENSE'), (Join-Path $Licenses 'Xray-core.txt'))
+    } finally { $XrayArchive.Dispose() }
+    $ZapArchive = [IO.Compression.ZipFile]::OpenRead($ZapPackage)
+    try {
+        foreach ($Line in Get-Content -LiteralPath 'assets\zapret-2.0.0.sha256') {
+            if ($Line -cnotmatch '^([a-f0-9]{64})  ((bin|lua)/[a-zA-Z0-9_.-]+)$') { throw 'Invalid Zapret manifest' }
+            $Digest = $Matches[1]
+            $Relative = $Matches[2]
+            $Destination = Join-Path $Stage "zapret\$Relative"
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($Destination))
+            $Entry = $ZapArchive.GetEntry("zapret-discord-youtube-2.0.0/$Relative")
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($Entry, $Destination)
+            if ((Get-FileHash -LiteralPath $Destination).Hash -ne $Digest) { throw "Invalid Zapret component $Relative" }
+        }
+    } finally { $ZapArchive.Dispose() }
+    Copy-Item -LiteralPath 'assets\zapret-NOTICE.txt' -Destination (Join-Path $Licenses 'zapret.txt')
     $Archive = [IO.Compression.ZipFile]::OpenRead($CorePackage)
     try {
         foreach ($File in 'sing-box.exe','libcronet.dll','LICENSE') {

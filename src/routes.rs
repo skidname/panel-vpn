@@ -57,6 +57,7 @@ pub static CATALOG: LazyLock<Vec<Entry>> = LazyLock::new(|| {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Rules {
+    pub zap: crate::zapret::Settings,
     pub only: bool,
     pub selected: BTreeSet<String>,
     pub custom: Vec<String>,
@@ -159,7 +160,10 @@ fn app_patterns(item: &Entry, patterns: &mut Vec<String>) {
 
 impl Rules {
     pub fn from_json(v: &Value) -> Self {
-        let mut rules = Self::default();
+        let mut rules = Self {
+            zap: crate::zapret::Settings::from_json(&v["zapret"]),
+            ..Self::default()
+        };
         for key in v["custom"]
             .as_array()
             .into_iter()
@@ -187,7 +191,7 @@ impl Rules {
     }
 
     pub fn json(&self) -> Value {
-        json!({"only":self.only,"selected":self.selected,"custom":self.custom})
+        json!({"only":self.only,"selected":self.selected,"custom":self.custom,"zapret":self.zap.json()})
     }
 
     pub fn len(&self) -> usize {
@@ -280,6 +284,37 @@ impl Rules {
     }
 
     pub fn apply(&self, cfg: &mut Value) {
+        self.apply_base(cfg);
+        if !self.zap.enabled || cfg["inbounds"][0]["type"] != "tun" {
+            return;
+        }
+        let out = cfg["outbounds"].as_array_mut().unwrap();
+        if !out.iter().any(|o| o["tag"] == "direct") {
+            out.push(json!({"type":"direct","tag":"direct"}));
+        }
+        let mut apps = Vec::new();
+        let mut domains = Vec::new();
+        for i in 0..crate::zapret::IDS.len() {
+            let Some(dest) = self.zap.dest(i) else {
+                continue;
+            };
+            let entry = crate::zapret::item(i);
+            let mut patterns = Vec::new();
+            app_patterns(entry, &mut patterns);
+            if !patterns.is_empty() {
+                apps.push(json!({"inbound":"in","process_path_regex":patterns,"action":"route","outbound":dest}));
+            }
+            domains.push(json!({"inbound":"in","domain_suffix":entry.domains.split_ascii_whitespace().collect::<Vec<_>>(),"action":"route","outbound":dest}));
+        }
+        cfg["route"]["find_process"] = json!(true);
+        let rules = cfg["route"]["rules"].as_array_mut().unwrap();
+        // Keep DNS interception first. Service-specific applications and domains
+        // take precedence over a broad browser rule, never over DNS interception.
+        let sniff = rules.remove(rules.iter().position(|r| r["action"] == "sniff").unwrap());
+        rules.splice(1..1, apps.into_iter().chain([sniff]).chain(domains));
+    }
+
+    fn apply_base(&self, cfg: &mut Value) {
         if self.selected.is_empty() || cfg["inbounds"][0]["type"] != "tun" {
             return;
         }
@@ -344,6 +379,52 @@ mod tests {
         os::windows::process::CommandExt,
         process::{Command, Stdio},
     };
+
+    #[test]
+    fn zapret_before_browser_without_affecting_other_traffic() {
+        let mut routes = Rules::default();
+        routes.preset(2);
+        routes.zap.enabled = true;
+        let mut cfg = base(Mode::Tun);
+        routes.apply(&mut cfg);
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        assert_eq!(rules[0]["action"], "hijack-dns");
+        let sniff = rules.iter().position(|v| v["action"] == "sniff").unwrap();
+        for (domain, target) in [
+            ("youtube.com", "direct"),
+            ("discord.com", "direct"),
+            ("chatgpt.com", "tunnel"),
+            ("telegram.org", "tunnel"),
+        ] {
+            let i = rules
+                .iter()
+                .position(|v| {
+                    v["domain_suffix"]
+                        .as_array()
+                        .is_some_and(|s| s.iter().any(|d| d == domain))
+                })
+                .unwrap();
+            assert!(i > sniff && i < rules.len() - 1);
+            assert_eq!(rules[i]["outbound"], target);
+        }
+        assert_eq!(cfg["route"]["final"], "direct");
+        assert_eq!(
+            cfg["outbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| e["tag"] == "direct")
+                .count(),
+            1
+        );
+        assert_eq!(routes, Rules::from_json(&routes.json()));
+        for mode in [Mode::Proxy, Mode::Local] {
+            let mut cfg = base(mode);
+            let unchanged = cfg.clone();
+            routes.apply(&mut cfg);
+            assert_eq!(cfg, unchanged);
+        }
+    }
 
     fn base(mode: Mode) -> Value {
         config(
@@ -514,6 +595,7 @@ mod tests {
                 } else {
                     rules.add("example.test").unwrap();
                 }
+                rules.zap.enabled = true;
                 let mut cfg = base(Mode::Tun);
                 rules.apply(&mut cfg);
                 // Replace interfaces and outbound transports only. Keep the
@@ -539,7 +621,16 @@ mod tests {
                     .unwrap()
                     .write_all(cfg.to_string().as_bytes())
                     .unwrap();
-                for host in ["app.example.test", "unrelated.test"] {
+                for host in [
+                    "app.example.test",
+                    "unrelated.test",
+                    "www.youtube.com",
+                    "cdn.discordapp.com",
+                    "chatgpt.com",
+                    "web.telegram.org",
+                    "rr1.googlevideo.com",
+                    "notyoutube.com",
+                ] {
                     let start = Instant::now();
                     let mut stream = loop {
                         if let Ok(stream) =
@@ -562,9 +653,14 @@ mod tests {
                         thread::sleep(Duration::from_millis(5));
                     };
                     let selected = by_process || host == "app.example.test";
+                    let via_vpn = match host {
+                        "www.youtube.com" | "rr1.googlevideo.com" | "cdn.discordapp.com" => false,
+                        "chatgpt.com" | "web.telegram.org" => true,
+                        _ => selected == only,
+                    };
                     assert_eq!(
                         chosen == 0,
-                        selected == only,
+                        via_vpn,
                         "only={only} process={by_process} host={host}"
                     );
                 }

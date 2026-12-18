@@ -4,7 +4,19 @@ pub(super) const PICKER_ROWS: usize = 7;
 const PICKER_ROW: f32 = 34.;
 const GROUP_HEIGHT: f32 = 23.;
 const SEARCH_HEIGHT: f32 = 44.;
-const PICKER_HEIGHT: f32 = SEARCH_HEIGHT + GROUP_HEIGHT * 2. + PICKER_ROW * PICKER_ROWS as f32 + 8.;
+fn picker_height(count: usize, favorites: usize) -> f32 {
+    // Keep the viewport fixed as favorites scroll out of sight. Long lists
+    // use the stars alone, so there is no phantom space for group headers.
+    let groups = if count > PICKER_ROWS || favorites == 0 {
+        0.
+    } else if favorites == count {
+        1.
+    } else {
+        2.
+    };
+    SEARCH_HEIGHT + GROUP_HEIGHT * groups + PICKER_ROW * count.clamp(1, PICKER_ROWS) as f32 + 8.
+}
+const PICKER_HEIGHT: f32 = SEARCH_HEIGHT + PICKER_ROW * PICKER_ROWS as f32 + 8.;
 const PICKER_WIDTH: f32 = 268.;
 const MENU_WIDTH: f32 = 280.;
 const MODE_ROW: f32 = 40.;
@@ -381,6 +393,7 @@ impl App {
     }
 
     pub(super) fn open_picker(&mut self) {
+        self.sources.clear();
         self.picker = true;
         self.popup = None;
         self.query.clear();
@@ -445,20 +458,9 @@ impl App {
             .unwrap_or_else(|| (self.picker_items(), self.offset, String::new()));
         let count = list.len();
         let favorites = list.iter().take_while(|i| self.favs.contains(i)).count();
-        let Rect(x, y, width, max_height) = self.picker_rect();
+        let Rect(x, y, width, _) = self.picker_rect();
         let scroll = count > PICKER_ROWS;
-        let groups = if favorites == 0 {
-            0.
-        } else if favorites == count {
-            1.
-        } else {
-            2.
-        };
-        let height = if scroll {
-            max_height
-        } else {
-            SEARCH_HEIGHT + GROUP_HEIGHT * groups + PICKER_ROW * count.max(1) as f32 + 8.
-        };
+        let height = picker_height(count, favorites);
         let panel = Rect(x, y, width, height);
         let band = self.menu_band(frame, panel);
         let clip = if let Some(f) = frame {
@@ -528,7 +530,7 @@ impl App {
             let mut last = None;
             for (index, i) in list.into_iter().skip(offset).take(PICKER_ROWS).enumerate() {
                 let starred = self.favs.contains(&i);
-                let group = favorites > 0 && last != Some(starred);
+                let group = !scroll && favorites > 0 && last != Some(starred);
                 let row_bottom = top + PICKER_ROW + if group { GROUP_HEIGHT } else { 0. };
                 let reveal = frame.map_or(1., |f| f.row(index + 1, row_bottom, edge));
                 if reveal <= 0. {
@@ -567,19 +569,35 @@ impl App {
                     if chosen { c.ink } else { c.bg },
                     if chosen { c.bg } else { c.muted },
                 );
-                c.text(
-                    &self.title(i),
-                    Rect(
-                        x + 43.,
-                        top,
-                        right - x - if chosen { 105. } else { 82. },
-                        PICKER_ROW,
-                    ),
-                    14.,
-                    false,
-                    c.ink,
-                    0,
-                );
+                let room = right - x - if chosen { 105. } else { 82. };
+                let source = self.sources.label(&self.items()[i]);
+                if source.is_empty() {
+                    c.text(
+                        &self.title(i),
+                        Rect(x + 43., top, room, PICKER_ROW),
+                        14.,
+                        false,
+                        c.ink,
+                        0,
+                    );
+                } else {
+                    c.text(
+                        &self.title(i),
+                        Rect(x + 43., top, room, 18.),
+                        13.,
+                        true,
+                        c.ink,
+                        0,
+                    );
+                    c.text(
+                        &source,
+                        Rect(x + 43., top + 17., room, 16.),
+                        11.,
+                        false,
+                        c.muted,
+                        0,
+                    );
+                }
                 if chosen {
                     let cx = right - 48.;
                     c.stroke(
@@ -936,6 +954,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn scrolled_list_has_no_extra_group_headers() {
+        for n in [0, 1, 7, 23] {
+            assert_eq!(picker_height(23, n), SEARCH_HEIGHT + 7. * PICKER_ROW + 8.);
+        }
+        assert_eq!(
+            picker_height(1, 1),
+            SEARCH_HEIGHT + GROUP_HEIGHT + PICKER_ROW + 8.
+        );
+    }
     #[test]
     fn server_picker_grows_with_the_name_and_stays_aligned() {
         let mut a = App::new();

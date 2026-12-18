@@ -30,12 +30,13 @@ pub(super) struct Pings {
 
 fn batch(
     exe: &std::path::Path,
+    kernel: engine::Kernel,
     items: &[(usize, Value, Option<crate::country::ExitProbe>)],
     tx: &Sender<(usize, Option<u64>)>,
 ) -> bool {
     let profiles: Vec<_> = items.iter().map(|(_, out, _)| out.clone()).collect();
     let locate: Vec<_> = items.iter().map(|(_, _, probe)| probe.is_some()).collect();
-    match Core::probes(exe.to_owned(), &profiles, &locate) {
+    match Core::probes(exe.to_owned(), &profiles, &locate, kernel) {
         Ok((core, ports)) => std::thread::scope(|scope| {
             let mut tasks = Vec::new();
             for (id, (profile, _, probe)) in items.iter().enumerate() {
@@ -57,7 +58,7 @@ fn batch(
         // A malformed profile must not prevent the others from being checked.
         Err(_) if items.len() > 1 => {
             let (left, right) = items.split_at(items.len() / 2);
-            batch(exe, left, tx) && batch(exe, right, tx)
+            batch(exe, kernel, left, tx) && batch(exe, kernel, right, tx)
         }
         Err(_) => tx.send((items[0].0, None)).is_ok(),
     }
@@ -66,6 +67,7 @@ fn batch(
 impl Pings {
     pub(super) fn start(
         items: &[Value],
+        kernel: engine::Kernel,
         countries: &Countries,
         session: u64,
         active: Option<(usize, engine::Controller)>,
@@ -97,7 +99,7 @@ impl Pings {
                 return;
             }
             for chunk in jobs.chunks(BATCH) {
-                if !batch(&exe, chunk, &tx) {
+                if !batch(&exe, kernel, chunk, &tx) {
                     break;
                 }
             }

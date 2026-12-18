@@ -42,8 +42,12 @@ impl App {
         let x = self.responsive(18., 28.);
         let right = w - x;
         let width = right - x;
-        let top = self.responsive(126., 136.);
-        let row = self.responsive(49., 56.);
+        let top = self.responsive(124., 132.);
+        let row = if self.updates.available.is_some() {
+            self.responsive(44., 49.)
+        } else {
+            self.responsive(46., 51.)
+        };
         let indent = self.responsive(28., 32.);
         let label_x = x + indent;
         let label_w = width - indent;
@@ -170,7 +174,66 @@ impl App {
         }
 
         let y = top + row * 5.;
-        let end = h - 60.;
+        c.rounded(Rect(x, y, width, 1.), 0., c.line);
+        let mid = y + row * 0.5;
+        chrome::icon(c, Icon::Apps, x + 9., mid, icon_color);
+        let sw = self.responsive(145., 162.);
+        c.text(
+            "Ядро",
+            Rect(label_x, mid - 22., label_w - sw - 4., 24.),
+            size,
+            true,
+            c.ink,
+            0,
+        );
+        let active = self.core.as_ref().map(Core::kernel);
+        let detail = match active {
+            Some(engine::Kernel::SingBox) => "Сейчас работает sing-box",
+            Some(engine::Kernel::Xray) => "Сейчас работает Xray",
+            None if self.kernel == engine::Kernel::Xray
+                && self.items().get(self.selected).is_some_and(|p| {
+                    self.kernel.effective(&p["out"]) == engine::Kernel::SingBox
+                }) =>
+            {
+                "Для этого сервера — sing-box"
+            }
+            None => "Для новых подключений",
+        };
+        c.text(
+            detail,
+            Rect(label_x, mid + 1., label_w - sw - 4., 21.),
+            detail_size,
+            false,
+            c.muted,
+            0,
+        );
+        c.rounded(Rect(right - sw, mid - 17., sw, 34.), 11., c.card);
+        let step = (sw - 6.) * 0.5;
+        for (i, k) in [engine::Kernel::SingBox, engine::Kernel::Xray]
+            .into_iter()
+            .enumerate()
+        {
+            let a = Act::Kernel(k);
+            let r = Rect(right - sw + 3. + step * i as f32, mid - 14., step, 28.);
+            let active = self.kernel == k;
+            if active {
+                c.rounded(r, 8., c.ink);
+            }
+            c.center(
+                k.name(),
+                r,
+                12.5,
+                true,
+                if active {
+                    c.bg
+                } else {
+                    mix(c.muted, c.ink, self.heat(a))
+                },
+            );
+            self.hits.push((r, a));
+        }
+        let y = top + row * 6.;
+        let end = h - 48.;
         c.rounded(Rect(x, y, width, 1.), 0., c.line);
         let title = format!("Panel {}", updates::VERSION);
         chrome::icon(c, Icon::Version, x + 9., y + 28., icon_color);
@@ -228,8 +291,8 @@ impl App {
         );
         c.rounded(Rect(x, y + 56., width, 1.), 0., c.line);
         if let Some(r) = &self.updates.available {
-            for (i, line) in r.summary.iter().enumerate() {
-                let yy = y + 60. + i as f32 * 19.;
+            for (i, line) in r.summary.iter().take(3).enumerate() {
+                let yy = y + 57. + i as f32 * 18.;
                 c.stroke(&[(x, yy + 11.), (x + 6., yy + 11.)], 1.4, c.muted);
                 c.text(
                     line,
@@ -261,31 +324,16 @@ impl App {
         } else {
             chrome::icon(c, Icon::History, x + 9., y + 86., icon_color);
             c.text(
-                "Обновления из GitHub Releases",
-                Rect(label_x, y + 64., label_w, 24.),
+                "GitHub Releases",
+                Rect(label_x, y + 64., label_w - 174., 44.),
                 size,
                 true,
                 c.ink,
                 0,
             );
-            c.text(
-                "Вы сами решаете, когда скачать и установить их.",
-                Rect(label_x, y + 87., label_w, 23.),
-                detail_size,
-                false,
-                c.muted,
-                0,
-            );
             self.button(
                 c,
-                Rect(
-                    self.responsive(x, right - 169.),
-                    end - 45.
-                        + (y + 68. - (end - 45.))
-                            * ((self.expansion() - 0.72) / 0.28).clamp(0., 1.),
-                    169.,
-                    36.,
-                ),
+                Rect(right - 169., y + 68., 169., 36.),
                 Act::Changes,
                 "История версий",
                 true,

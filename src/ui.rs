@@ -8,7 +8,10 @@ mod ping;
 mod route_page;
 pub use route_page::{RouteAction, ROUTES};
 mod settings;
+mod sources;
 mod toolbar;
+mod zapret_page;
+pub const ZAPRET: usize = 6;
 const TAB_TIME: f32 = 0.29;
 use crate::{
     country::Countries,
@@ -23,7 +26,11 @@ use serde_json::{json, Value};
 use std::{
     collections::{HashSet, VecDeque},
     ptr::{null, null_mut},
-    sync::mpsc::{channel, Receiver, Sender},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{channel, Receiver, Sender},
+        Arc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -38,6 +45,7 @@ use windows_sys::{
 
 pub enum Event {
     Started(R<Core>),
+    Standalone(R<crate::zapret::Standalone>),
     Imported(R<Value>),
     Stopped(R<()>),
 }
@@ -51,6 +59,8 @@ pub fn search_hint(small: bool) -> windows_sys::core::PCWSTR {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Act {
     Tab(usize),
+    Source(Option<usize>),
+    SourcePage(usize),
     ShowServers,
     MoreServers,
     ScrollPicker,
@@ -77,6 +87,11 @@ pub enum Act {
     Main,
     Mode,
     Routes,
+    Kernel(engine::Kernel),
+    ZapManual,
+    ZapSwitch,
+    ZapChoice(usize, bool),
+    ZapSave,
     Route(RouteAction),
     SetMode(Mode),
     AlwaysAdmin,
@@ -125,6 +140,7 @@ pub struct App {
     pub motion: bool,
     pub press: Option<Act>,
     pub hits: Vec<(Rect, Act)>,
+    sources: sources::Sources,
     data: Value,
     selected: usize,
     selection: Option<(usize, Instant)>,
@@ -138,6 +154,12 @@ pub struct App {
     pub flags: Option<Flags>,
     rules: crate::routes::Rules,
     editor: route_page::Editor,
+    kernel: engine::Kernel,
+    standalone: Option<crate::zapret::Standalone>,
+    resume_standalone: bool,
+    starting_standalone: bool,
+    zap_draft: crate::zapret::Settings,
+    zap_motion: Option<(usize, Instant)>,
     countries: Countries,
     filter: bool,
     query: String,
@@ -146,12 +168,14 @@ pub struct App {
     pub picker: bool,
     picker_drag_offset: f32,
     busy: bool,
+    cancel_start: Arc<AtomicBool>,
     progress: Option<connection::Progress>,
     clock: connection::Clock,
     verified: Option<session::Verified>,
     notice: String,
     notice_since: Instant,
     confirm: Option<Act>,
+    paste_lines: usize,
     at: Instant,
     status_at: Instant,
     core: Option<Core>,
@@ -228,6 +252,17 @@ impl App {
             flags: None,
             rules: crate::routes::Rules::from_json(&prefs["routes"]),
             editor: route_page::Editor::default(),
+            kernel: if prefs["engine"] == "Xray" {
+                engine::Kernel::Xray
+            } else {
+                engine::Kernel::SingBox
+            },
+            standalone: None,
+            resume_standalone: false,
+            starting_standalone: false,
+            zap_draft: Default::default(),
+            zap_motion: None,
+            sources: sources::Sources::from_data(&data),
             data,
             selected,
             selection: None,
@@ -245,12 +280,14 @@ impl App {
             picker: false,
             picker_drag_offset: 0.,
             busy: false,
+            cancel_start: Arc::default(),
             progress: None,
             clock: connection::Clock::default(),
             verified: None,
             notice,
             notice_since: Instant::now(),
             confirm: None,
+            paste_lines: 0,
             at: Instant::now(),
             status_at: Instant::now() - Duration::from_secs(2),
             core: None,
@@ -302,6 +339,7 @@ impl App {
     }
     pub fn header_only(&self) -> bool {
         !self.in_transition()
+            && !self.zap_animating()
             && !self.route_animating(0.06)
             && !self.menu_animating(0.06)
             && !self.status_animating(0.06)
@@ -329,6 +367,7 @@ impl App {
     pub fn animating(&self) -> bool {
         self.motion
             && (self.in_transition()
+                || self.zap_animating()
                 || self.route_animating(0.)
                 || self.menu_animating(0.)
                 || self.status_animating(0.)
@@ -434,8 +473,9 @@ impl App {
         if id == 4 {
             return self.tool_rect(3);
         }
-        let (sx, sw) = [(14., 68.), (86., 82.), (172., 106.)][id];
-        let (x, w) = [(18., 96.), (116., 110.), (228., 134.)][id];
+        let slot = if id == ZAPRET { 3 } else { id };
+        let (sx, sw) = [(10., 54.), (66., 68.), (136., 84.), (222., 58.)][slot];
+        let (x, w) = [(18., 96.), (116., 110.), (228., 134.), (364., 96.)][slot];
         let (y, h) = self.tab_row();
         Rect(self.responsive(sx, x), y, self.responsive(sw, w), h)
     }
@@ -457,21 +497,25 @@ impl App {
     fn tabs(&mut self, c: &Canvas, register: bool) {
         let first = self.tab_rect(0);
         let active = match self.page {
-            0..=2 | 4 => Some(self.indicator()),
+            0..=2 | 4 | ZAPRET => Some(self.indicator()),
             _ => None,
         };
         c.tab_strip(self.size().0, first.1 + first.3, active);
-        for (i, s) in ["Обзор", "Серверы", "Статистика"].into_iter().enumerate()
-        {
+        for (i, s) in [
+            (0, "Обзор"),
+            (1, "Серверы"),
+            (2, "Статистика"),
+            (ZAPRET, "Запрет"),
+        ] {
             let r = self.tab_rect(i);
             let col = if self.page == i {
                 c.ink
             } else {
                 mix(c.muted, c.ink, self.heat(Act::Tab(i)))
             };
-            c.center(s, r, self.responsive(13., 15.), true, col);
+            c.center(s, r, self.responsive(12., 15.), true, col);
             if register {
-                let gap = self.responsive(2., 1.);
+                let gap = 1.;
                 self.hits
                     .push((Rect(r.0 - gap, r.1, r.2 + gap * 2., r.3), Act::Tab(i)));
             }
@@ -509,8 +553,14 @@ impl App {
         let q = self.query.trim().to_lowercase();
         (0..self.count())
             .filter(|&i| {
-                (!self.filter || self.favs.contains(&i))
+                self.sources.accepts(&self.items()[i])
+                    && (!self.filter || self.favs.contains(&i))
                     && (q.is_empty()
+                        || self
+                            .sources
+                            .label(&self.items()[i])
+                            .to_lowercase()
+                            .contains(&q)
                         || self.title(i).to_lowercase().contains(&q)
                         || self.countries.get(i).map_or_else(
                             || format!("{:02}", i + 1).contains(&q),
@@ -618,7 +668,7 @@ impl App {
                 "close_to_tray": self.close_to_tray,
                 "auto_updates":self.updates.automatic,
                 "experimental_animations": self.experimental,
-                "debug_enabled":self.debug_enabled,
+                "debug_enabled":self.debug_enabled,"engine":self.kernel.name(),
                 "routes": self.rules.json(),
                 "dismissed_version":self.updates.dismissed,
                 "mode": match self.mode {Mode::Tun=>"tun",Mode::Proxy=>"proxy",Mode::Local=>"local"}
@@ -751,6 +801,11 @@ impl App {
     }
     pub unsafe fn changed(&mut self) {
         if !self.guard && self.page == 3 {
+            let text = zeroize::Zeroizing::new(self.read_edit());
+            self.paste_lines = text
+                .split('\u{2028}')
+                .filter(|s| !s.trim().is_empty() && !s.trim_start().starts_with('#'))
+                .count();
             self.confirm = None;
             self.notice.clear()
         }
@@ -791,6 +846,12 @@ impl App {
         if switched {
             crate::transition::page(self, if self.experimental { 0.33 } else { 0.27 });
         }
+        if switched && p == ZAPRET {
+            self.zap_draft = self.rules.zap;
+            self.zap_motion = None;
+        }
+        self.paste_lines = 0;
+        self.sources.clear();
         self.page = p;
         self.confirm = None;
         self.filter = false;
@@ -822,6 +883,9 @@ impl App {
         } else {
             self.notify("Не удалось восстановить профиль TUN");
         }
+    }
+    fn starting_tun(&self) -> bool {
+        self.busy && self.connecting() && self.mode == Mode::Tun
     }
     pub fn connect(&mut self) {
         self.debug_state("connect.request");
@@ -858,11 +922,19 @@ impl App {
         }
         let p = self.items()[self.selected].clone();
         let locate = self.countries.probe(self.selected);
+        let kernel = self.kernel;
         let routes = self.rules.clone();
         self.busy = true;
         self.reset();
         self.progress = Some(connection::Progress::new());
+        self.cancel_start = Arc::default();
+        let cancel = self.cancel_start.clone();
         let old = self.core.take();
+        // Suspend the direct-mode filter before a VPN can capture traffic.
+        // TUN owns its own endpoint exclusions when paired mode is enabled.
+        if self.standalone.take().is_some() {
+            self.resume_standalone = true;
+        }
         let mode = self.mode;
         let serial = self.serial;
         let journal = self.journal.clone();
@@ -875,12 +947,14 @@ impl App {
                     engine::core_path(),
                     &p,
                     mode,
+                    kernel,
                     serial,
                     samples,
                     journal,
                     Some(hwnd),
                     locate,
                     &routes,
+                    &cancel,
                 )
             });
             let _ = events.send(Event::Started(result));
@@ -900,22 +974,26 @@ impl App {
             });
         }
     }
-    fn import(&mut self, text: String) {
+    fn import(&mut self, text: Option<String>) {
         if self.busy || self.active() {
             self.notify("Сначала отключитесь");
             return;
         }
-        if text.trim().is_empty() {
-            self.notify("Вставьте ссылку в поле");
+        if text.as_ref().is_some_and(|s| s.trim().is_empty()) {
+            self.notify("Вставьте ссылки в поле");
             return;
         }
         self.busy = true;
         self.notice.clear();
         let tx = self.events.0.clone();
         let hwnd = self.hwnd as usize;
+        let existing = self.data.clone();
         thread::spawn(move || {
-            let text = zeroize::Zeroizing::new(text);
-            let _ = tx.send(Event::Imported(profiles::import(&text)));
+            let text = text.map(zeroize::Zeroizing::new);
+            let _ = tx.send(Event::Imported(profiles::merge(
+                &existing,
+                text.as_ref().map(|s| s.as_str()),
+            )));
             crate::wake_window(hwnd);
         });
     }
@@ -925,39 +1003,44 @@ impl App {
             self.notify(e);
             return;
         }
-        let old = self.title(self.selected);
-        let liked: HashSet<String> = self.favs.iter().map(|i| self.title(*i)).collect();
+        let next = data["profiles"].as_array().map_or(&[][..], Vec::as_slice);
+        let mapping = profiles::remap(self.items(), next);
+        self.selected = mapping.get(self.selected).copied().flatten().unwrap_or(0);
+        self.favs = self
+            .favs
+            .iter()
+            .filter_map(|&i| mapping.get(i).copied().flatten())
+            .collect();
         let skipped = data["skipped"].as_u64().unwrap_or(0);
+        let failed = data["failed"].as_u64().unwrap_or(0);
         self.countries = Countries::new(&data);
         self.countries.persist();
         self.selection = None;
+        let mut sources = sources::Sources::from_data(&data);
+        sources.selected = self.sources.selected.filter(|&id| {
+            next.iter().any(|p| {
+                p["owners"]
+                    .as_array()
+                    .is_some_and(|ids| ids.contains(&json!(id)))
+            })
+        });
+        self.sources = sources;
         self.data = data;
-        self.favs = (0..self.count())
-            .filter(|i| liked.contains(&self.title(*i)))
-            .collect();
-        self.selected = (0..self.count())
-            .find(|i| self.title(*i) == old)
-            .unwrap_or(0);
         self.remember();
         self.reset();
         self.pings = ping::Pings::default();
-        let refresh = self.page == 1;
-        if refresh {
+        if self.page == 1 {
             self.scroll(0);
         } else {
-            self.goto(0);
+            self.goto(1);
         }
         if self.count() > 0 {
-            self.notify(&if skipped > 0 {
-                format!(
-                    "Добавлено серверов: {}, пропущено: {}",
-                    self.count(),
-                    skipped
-                )
-            } else if refresh {
-                format!("Список обновлён. Серверов в подписке: {}", self.count())
+            self.notify(&if failed > 0 {
+                format!("Серверов {} · Недоступно подписок {failed}", self.count())
+            } else if skipped > 0 {
+                format!("Серверов {} · Пропущено {skipped}", self.count())
             } else {
-                format!("Добавлено серверов: {}", self.count())
+                format!("Список обновлён · Серверов {}", self.count())
             });
         }
     }
@@ -1000,7 +1083,31 @@ impl App {
         while let Ok(ev) = self.events.1.try_recv() {
             self.busy = false;
             change = true;
+            // A cancellation can race with a successful launch. Drop the
+            // returned TUN core and invalidate any pending latency results.
+            if matches!(ev, Event::Started(_)) && self.cancel_start.swap(false, Ordering::AcqRel) {
+                drop(ev);
+                self.reset();
+                self.debug_state("connect.cancelled");
+                self.notify("Подключение отменено");
+                continue;
+            }
             match ev {
+                Event::Standalone(result) => {
+                    self.starting_standalone = false;
+                    match result {
+                        Ok(runtime) => {
+                            self.standalone = Some(runtime);
+                        }
+                        Err(e) => {
+                            self.record_error(e);
+                            self.notify(e);
+                            if self.hidden() {
+                                self.tray.notify("Panel", e);
+                            }
+                        }
+                    }
+                }
                 Event::Started(Ok(core)) => {
                     self.core = Some(core);
                     self.debug_state("connect.ready");
@@ -1022,6 +1129,15 @@ impl App {
                 }
             }
         }
+        if self.core.as_mut().is_some_and(Core::zap_lost) {
+            let reason = "«Запрет» остановился. VPN работает, исключения остались";
+            self.journal.error(reason);
+            self.notify(reason);
+            if self.hidden() {
+                self.tray.notify("Panel", reason);
+            }
+            change = true;
+        }
         if self.core.as_mut().is_some_and(|c| !c.alive()) {
             drop(self.core.take());
             self.reset();
@@ -1034,6 +1150,21 @@ impl App {
                 );
             }
             change = true
+        }
+        if self.standalone.as_mut().is_some_and(|s| !s.running()) {
+            self.standalone.take();
+            let reason = "«Запрет» неожиданно остановился";
+            self.record_error(reason);
+            self.notify(reason);
+            if self.hidden() {
+                self.tray.notify("Panel", reason);
+            }
+            change = true;
+        }
+        if self.resume_standalone && !self.active() && !self.busy {
+            self.resume_standalone = false;
+            self.start_standalone();
+            change = true;
         }
         while let Ok(sample) = self.samples.1.try_recv() {
             match sample {
@@ -1087,6 +1218,7 @@ impl App {
         change
     }
     pub fn cleanup(&mut self) {
+        self.standalone.take();
         self.tray.remove();
         if let Some(c) = self.core.take() {
             let _ = c.close();
@@ -1115,7 +1247,31 @@ impl App {
         if self.resizing() && !matches!(a, Act::Min | Act::Close | Act::Debug) {
             return;
         }
+        let starting = self.starting_tun();
+        if starting && a == Act::Main {
+            self.cancel_start.store(true, Ordering::Release);
+            self.journal
+                .debug()
+                .event(format_args!("connect.cancel_request s={}", self.serial));
+            self.notify("Отменяем подключение…");
+            return;
+        }
+        let navigate = self.connecting()
+            && matches!(
+                a,
+                Act::Tab(_)
+                    | Act::Settings
+                    | Act::Cancel
+                    | Act::Metric(_)
+                    | Act::Range(_)
+                    | Act::Filter(_)
+                    | Act::Search
+                    | Act::Clear
+                    | Act::Next
+                    | Act::Prev
+            );
         if self.busy
+            && !navigate
             && !matches!(
                 a,
                 Act::Min | Act::Theme | Act::Console | Act::Debug | Act::LogsFolder
@@ -1177,6 +1333,23 @@ impl App {
                 } else if a == Act::Download {
                     self.notify("Загрузка открыта в браузере");
                 }
+            }
+            Act::Kernel(kernel) => {
+                if self.kernel != kernel {
+                    let old = self.kernel;
+                    self.kernel = kernel;
+                    if !self.remember() {
+                        self.kernel = old;
+                        return;
+                    }
+                    self.pings = ping::Pings::default();
+                    if self.core.is_some() {
+                        self.notify("Ядро сменится при следующем подключении");
+                    }
+                }
+            }
+            Act::ZapManual | Act::ZapSwitch | Act::ZapChoice(..) | Act::ZapSave => {
+                self.zap_action(a)
             }
             Act::Exit => self.exit(),
             Act::Tab(t) => {
@@ -1251,6 +1424,7 @@ impl App {
                     self.scroll(0);
                 }
             }
+            Act::Source(..) | Act::SourcePage(..) => self.change_source(a),
             Act::Filter(f) => {
                 self.filter = f;
                 self.offset = 0
@@ -1294,6 +1468,7 @@ impl App {
                 if !self.pings.checking() {
                     self.pings = ping::Pings::start(
                         self.items(),
+                        self.kernel,
                         &self.countries,
                         self.serial,
                         self.core.as_ref().map(|c| (self.selected, c.controller())),
@@ -1301,8 +1476,8 @@ impl App {
                 }
             }
             Act::Refresh => {
-                if let Some(source) = self.data["source"].as_str() {
-                    self.import(source.to_string())
+                if profiles::has_subscriptions(&self.data) {
+                    self.import(None)
                 }
             }
             Act::Import => {
@@ -1314,18 +1489,13 @@ impl App {
                 }
             }
             Act::Submit => {
-                if self.count() > 0 && self.confirm != Some(a) {
-                    self.confirm = Some(a);
-                    self.notify("Заменить текущий список? Нажмите ещё раз");
-                } else {
-                    self.confirm = None;
-                    self.import(unsafe { self.read_edit() });
-                }
+                let input = zeroize::Zeroizing::new(unsafe { self.read_edit() });
+                self.import(Some(input.replace('\u{2028}', "\n")));
             }
             Act::Remove => {
                 if self.confirm != Some(a) {
                     self.confirm = Some(a);
-                    self.notify("Удалить подписку и серверы? Нажмите ещё раз")
+                    self.notify("Удалить все подписки и серверы? Нажмите ещё раз")
                 } else if !self.active() {
                     self.install(Value::Null)
                 }
@@ -1380,6 +1550,8 @@ impl App {
             } else {
                 "Panel — Подключено"
             }
+        } else if self.standalone.is_some() {
+            "Panel — «Запрет» без VPN"
         } else {
             "Panel — Отключено"
         };
@@ -1603,6 +1775,7 @@ impl App {
             2 => self.stats(c),
             4 => self.settings(c),
             ROUTES => self.routes_page(c),
+            ZAPRET => self.zap_page(c),
             _ => self.import_page(c),
         }
     }
@@ -1769,11 +1942,8 @@ impl App {
         self.hits.push((clear, Act::Clear));
     }
     fn server_capacity(&self) -> usize {
-        if self.small {
-            6
-        } else {
-            12
-        }
+        let rows = if self.sources.multiple() { 5 } else { 6 };
+        rows * if self.small { 1 } else { 2 }
     }
     fn server_toolbar(&mut self, c: &Canvas, pad: f32) {
         let right = self.size().0 - pad;
@@ -1791,7 +1961,7 @@ impl App {
             c.ink,
             0,
         );
-        let refresh = self.data["source"].as_str().is_some_and(|s| !s.is_empty());
+        let refresh = profiles::has_subscriptions(&self.data);
         let refresh_width = self.responsive(98., 116.);
         let gap = self.responsive(8., 10.);
         let edge = right - bw - gap;
@@ -1852,7 +2022,15 @@ impl App {
             self.sweep(c, &cells, Act::Filter(self.filter));
         }
         let mut x = pad + 3.;
-        for (i, (label, count)) in [("Все", self.count()), ("Избранное", self.favs.len())]
+        let mut total = 0;
+        let mut starred = 0;
+        for (i, p) in self.items().iter().enumerate() {
+            if self.sources.accepts(p) {
+                total += 1;
+                starred += usize::from(self.favs.contains(&i));
+            }
+        }
+        for (i, (label, count)) in [("Все", total), ("Избранное", starred)]
             .into_iter()
             .enumerate()
         {
@@ -1897,6 +2075,7 @@ impl App {
             x += rect.2;
         }
         self.field(c);
+        self.source_filter(c, pad);
     }
     // Separate alternate rows horizontally before folding them into pairs.
     // Each card has one continuous path and cannot pass through another one.
@@ -1914,7 +2093,11 @@ impl App {
         let x = if pos % 2 == 0 { pad } else { w - pad - width };
         Rect(
             x,
-            self.responsive(194., 212.) + row * self.responsive(59., 64.),
+            (if self.sources.multiple() {
+                self.responsive(226., 240.)
+            } else {
+                self.responsive(194., 212.)
+            }) + row * self.responsive(59., 64.),
             width,
             self.responsive(53., 56.),
         )
@@ -1929,7 +2112,17 @@ impl App {
         let step = self.server_capacity();
         let t = self.expansion();
         let fold = ((t - 0.5) * 2.).clamp(0., 1.);
-        let rows = if fold > 0. { 12 } else { 6 };
+        let rows = if self.sources.multiple() {
+            if fold > 0. {
+                10
+            } else {
+                5
+            }
+        } else if fold > 0. {
+            12
+        } else {
+            6
+        };
         if count == 0 {
             let msg = if self.count() == 0 {
                 "Добавьте свою ссылку через «Импорт»"
@@ -1968,10 +2161,14 @@ impl App {
             let pill = Rect(right - ping_width - 76., mid - 10., 76., 20.);
             let limit = if active { pill.0 } else { right - ping_width };
             let room = limit - text_x - 9.;
-            let protocol = self.items()[i]["out"]["type"]
-                .as_str()
-                .unwrap_or("")
-                .to_ascii_uppercase();
+            let out = &self.items()[i]["out"];
+            let protocol = match out["type"].as_str().unwrap_or("") {
+                "shadowsocks" if out["plugin"] == "v2ray-plugin" => "SS · WS".to_string(),
+                "vless" if out["transport"]["type"] == "ws" => "VLESS · WS".to_string(),
+                "shadowsocks" => "SS".to_string(),
+                t => t.to_ascii_uppercase(),
+            };
+            let source = self.sources.label(&self.items()[i]);
             let country = self.countries.get(i);
             let baseline = if protocol.is_empty() && country.is_none() {
                 mid
@@ -1994,9 +2191,29 @@ impl App {
                 c.center(&protocol, tag, 10., true, c.muted);
                 dx = pw + 6.;
             }
+            let mut details = Vec::new();
+            if !source.is_empty() {
+                details.push(source.as_str());
+            }
+            if self.kernel == engine::Kernel::Xray
+                && self.kernel.effective(out) == engine::Kernel::SingBox
+            {
+                details.push("sing-box");
+            }
             if let Some(country) = country {
+                if details.is_empty()
+                    || c.width(
+                        &format!("{} · {}", details.join(" · "), country.name),
+                        11.,
+                        false,
+                    ) < room - dx
+                {
+                    details.push(country.name);
+                }
+            }
+            if !details.is_empty() && room > dx {
                 c.text(
-                    country.name,
+                    &details.join(" · "),
                     Rect(text_x + dx, mid + 1., room - dx, 17.),
                     11.,
                     false,
@@ -2117,22 +2334,29 @@ impl App {
             c.ink,
         );
         c.center(
-            "Вставьте ссылку на подписку или сервер",
+            "Вставьте ссылки на подписки и серверы",
             Rect(8., r.1 - 73., w - 16., 27.),
             15.5,
             false,
             c.muted,
         );
         c.center(
-            "HTTPS, VLESS, VMess, Trojan, SS, HY2, TUIC",
+            "По одной ссылке на строку · Можно вставить списком",
             Rect(8., r.1 - 49., w - 16., 25.),
             13.,
             false,
             c.muted,
         );
         self.field(c);
+        let count = format!("Вставлено строк {} · Дубли пропустим", self.paste_lines);
         c.center(
-            "Ссылка будет скрыта и зашифрована в Windows",
+            if self.paste_lines > 1 {
+                &count
+            } else if self.count() > 0 {
+                "Прежние серверы останутся в списке"
+            } else {
+                "Ссылки хранятся на этом ПК в зашифрованном виде"
+            },
             Rect(10., r.1 + 66., w - 20., 24.),
             13.,
             false,
@@ -2155,7 +2379,7 @@ impl App {
             if self.busy {
                 "Загрузка…"
             } else if self.count() > 0 {
-                "Заменить список"
+                "Добавить"
             } else {
                 "Импортировать"
             },
@@ -2168,7 +2392,7 @@ impl App {
                 c,
                 Rect(mid - 120., y + 65., 240., 34.),
                 Act::Remove,
-                "Удалить подписку и серверы",
+                "Удалить все серверы",
                 false,
                 false,
                 13.,
@@ -2194,6 +2418,87 @@ fn speed(v: f32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kernel_is_saved_and_manual_mode_requires_a_service_but_no_profile() {
+        let mut a = App::new();
+        assert_eq!(a.kernel, engine::Kernel::SingBox);
+        a.action(Act::Settings);
+        a.action(Act::Kernel(engine::Kernel::Xray));
+        assert_eq!(App::new().kernel, engine::Kernel::Xray);
+        a.action(Act::Tab(ZAPRET));
+        assert_eq!(a.count(), 0);
+        a.action(Act::ZapChoice(0, false));
+        a.action(Act::ZapChoice(1, false));
+        a.action(Act::ZapManual);
+        assert!(a.message().contains("Discord"));
+        assert!(!a.busy && !a.active());
+        a.busy = true;
+        a.starting_standalone = true;
+        a.events
+            .0
+            .send(Event::Standalone(Err("mock conflict")))
+            .unwrap();
+        a.poll();
+        assert!(!a.busy && !a.starting_standalone && a.standalone.is_none());
+        assert_eq!(a.message(), "mock conflict");
+    }
+    #[test]
+    fn zapret_is_opt_in_and_discarding_a_draft_keeps_existing_rules() {
+        let mut a = App::new();
+        a.mode = Mode::Tun;
+        a.rules.preset(2);
+        let old = a.rules.clone();
+        a.action(Act::Tab(ZAPRET));
+        assert!(!a.zap_draft.enabled);
+        a.action(Act::ZapSwitch);
+        a.action(Act::Tab(1));
+        a.action(Act::Tab(ZAPRET));
+        assert_eq!(a.rules, old);
+        assert!(!a.zap_draft.enabled);
+        a.action(Act::ZapSwitch);
+        a.action(Act::ZapChoice(0, false));
+        a.action(Act::ZapChoice(1, false));
+        a.action(Act::ZapSave);
+        assert_eq!(a.rules, old);
+        a.action(Act::ZapChoice(1, true));
+        a.action(Act::ZapSave);
+        let b = App::new();
+        assert_eq!(b.rules.zap.dest(0), Some("tunnel"));
+        assert_eq!(b.rules.zap.dest(1), Some("direct"));
+        assert_eq!(b.rules.selected, old.selected);
+        assert_eq!(b.rules.only, old.only);
+        std::fs::remove_file(profiles::dir().join("preferences.dat")).unwrap();
+    }
+    #[test]
+    fn pending_tun_allows_navigation_and_cancellation_without_profile_changes() {
+        let mut a = App::new();
+        a.data = json!({"profiles":[{"label":"First"},{"label":"Second"}]});
+        a.mode = Mode::Tun;
+        a.busy = true;
+        a.progress = Some(connection::Progress::new());
+        a.action(Act::Settings);
+        assert_eq!(a.page, 4);
+        a.action(Act::Cancel);
+        assert_eq!(a.page, 0);
+        a.action(Act::Tab(1));
+        assert_eq!(a.page, 1);
+        a.action(Act::Choose(1));
+        assert_eq!(a.selected, 0);
+        a.action(Act::Tab(2));
+        assert_eq!(a.page, 2);
+        a.action(Act::Tab(0));
+        a.action(Act::Main);
+        assert!(a.cancel_start.load(Ordering::Acquire));
+        a.events.0.send(Event::Started(Err("cancelled"))).unwrap();
+        a.samples
+            .0
+            .send(Sample::Latency(a.serial, Some(12)))
+            .unwrap();
+        a.poll();
+        assert!(!a.busy && !a.connecting() && !a.active() && a.delay.is_none());
+        assert_eq!(a.message(), "Подключение отменено");
+    }
 
     #[test]
     fn debug_toggle_survives_restart_and_can_be_stopped_while_busy() {
