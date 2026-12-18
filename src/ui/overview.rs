@@ -64,6 +64,10 @@ impl Layout {
         }
     }
 
+    pub(super) fn button(mid: f32, top: f32) -> Rect {
+        Rect(mid - CONTROL_WIDTH / 2., top, CONTROL_WIDTH, 48.)
+    }
+
     fn mode_rect(self, mid: f32) -> Rect {
         Rect(
             mid - MENU_WIDTH / 2.,
@@ -84,6 +88,50 @@ const MODES: [(Mode, &str); 3] = [
 ];
 
 impl App {
+    pub(super) fn selection_animating(&self, extra: f32) -> bool {
+        if !self.motion || self.page > 1 {
+            return false;
+        }
+        if self
+            .selection
+            .is_some_and(|(_, t)| t.elapsed().as_secs_f32() < 0.92 + extra)
+        {
+            return true;
+        }
+        let target = match self.hover {
+            Some(Act::ShowServers) => self.selected,
+            Some(Act::Choose(i)) => i,
+            _ => return false,
+        };
+        self.countries.get(target).is_some() && self.hover_at.elapsed().as_secs_f32() < 0.92 + extra
+    }
+
+    pub(super) fn flag_motion(&self, index: usize, primary: bool) -> Option<(Option<usize>, f32)> {
+        if !self.motion || self.page > 1 {
+            return None;
+        }
+        if self.selected == index {
+            if let Some((previous, start)) = self.selection {
+                let age = start.elapsed().as_secs_f32();
+                if age < 0.92 {
+                    let old = if primary {
+                        self.countries.get(previous).map(|p| p.tile)
+                    } else {
+                        None
+                    };
+                    return Some((old, age));
+                }
+            }
+        }
+        let target = if primary {
+            Act::ShowServers
+        } else {
+            Act::Choose(index)
+        };
+        let age = self.hover_at.elapsed().as_secs_f32();
+        (self.hover == Some(target) && age < 0.92).then_some((None, age))
+    }
+
     fn server_rect(&self, label_width: f32) -> Rect {
         let w = self.size().0;
         let width = (label_width.ceil() + 76.).min(if self.small { 324. } else { PICKER_WIDTH });
@@ -126,7 +174,7 @@ impl App {
         }
         let Rect(_, sy, tw, _) = rect;
         let check = self.confirmation(Menu::Servers);
-        if check > 0. {
+        if check > 0. && self.countries.get(self.selected).is_none() {
             c.check(rect.0 + 21., sy + 20., 8. + 2. * check, c.ink, c.card);
         } else if is_empty {
             c.dot(rect.0 + 21., sy + 20., 13., c.bg);
@@ -256,11 +304,14 @@ impl App {
                 c.center(&name, Rect(x, qy - 16., space, 32.), 13., true, fg);
                 if active {
                     let end = left + width - 18.;
-                    c.stroke(
-                        &[(end - 4., qy), (end - 1., qy + 3.), (end + 5., qy - 3.)],
-                        1.7,
-                        fg,
-                    );
+                    let t = self
+                        .selection
+                        .map_or(1., |(_, at)| at.elapsed().as_secs_f32() / 0.32)
+                        .min(1.);
+                    let spring = 1. - (1. - t).powi(3) * (t * 7.).cos();
+                    if spring > 0.06 {
+                        c.check(end, qy, 7. * spring, fg, c.ink);
+                    }
                 }
                 if !self.picker && self.hover == Some(action) && c.width(&name, 13., true) > space {
                     tip = Some(name);
@@ -278,26 +329,9 @@ impl App {
                 self.hits.push((r, Act::MoreServers));
             }
         }
-        let main = if is_empty {
-            "Вставить ссылку"
-        } else if self.busy && self.progress.is_some() {
-            "Подключаем…"
-        } else if self.busy {
-            "Подождите…"
-        } else if self.active() {
-            "Отключить"
-        } else {
-            "Подключить"
-        };
-        self.button(
-            c,
-            Rect(mid - CONTROL_WIDTH / 2., ay, CONTROL_WIDTH, 48.),
-            Act::Main,
-            main,
-            true,
-            true,
-            16.,
-        );
+        let bounds = Layout::button(mid, ay);
+        self.draw_action(c, bounds);
+        self.hits.push((bounds, Act::Main));
         tip
     }
 
@@ -793,6 +827,25 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn flag_motion_stays_on_target_and_respects_reduced_motion() {
+        let mut a = App::new();
+        a.data = json!({"profiles":[{"country":"US"},{"country":"DE"}]});
+        a.countries = Countries::new(&a.data);
+        a.selected = 1;
+        a.selection = Some((0, Instant::now()));
+        a.motion = true;
+        let previous = a.countries.get(0).unwrap().tile;
+        assert_eq!(a.flag_motion(1, true).unwrap().0, Some(previous));
+        assert!(a.flag_motion(0, true).is_none());
+        assert!(a.selection_animating(0.));
+        a.motion = false;
+        assert!(a.flag_motion(1, true).is_none());
+        assert!(!a.selection_animating(0.));
+        a.motion = true;
+        a.selection = Some((0, Instant::now() - Duration::from_secs(2)));
+        assert!(!a.selection_animating(0.));
+    }
 
     #[test]
     fn picker_filters_pages_and_closes_without_leaving_overview() {

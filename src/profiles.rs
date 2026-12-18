@@ -166,6 +166,16 @@ impl Drop for Http {
     }
 }
 pub(crate) fn get_https(u: &Url, limit: usize) -> R<String> {
+    https(u, limit, None)
+}
+
+// A location check must never fall back to the system proxy or a direct request.
+pub(crate) fn exit_trace(port: u16) -> R<String> {
+    let url = Url::parse("https://www.cloudflare.com/cdn-cgi/trace").map_err(|_| HTTP)?;
+    https(&url, 4096, Some(port))
+}
+
+fn https(u: &Url, limit: usize, tunnel: Option<u16>) -> R<String> {
     if u.scheme() != "https" || !u.username().is_empty() || u.password().is_some() {
         return Err("Для подписки нужна ссылка HTTPS");
     }
@@ -173,15 +183,24 @@ pub(crate) fn get_https(u: &Url, limit: usize) -> R<String> {
     let path = Zeroizing::new(wide(
         &u[url::Position::BeforePath..url::Position::AfterQuery],
     ));
+    let proxy = tunnel.map(|port| wide(&format!("127.0.0.1:{port}")));
     unsafe {
         let session = Http::new(WinHttpOpen(
             w!("LocalPanel/1.0"),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            null(),
+            if proxy.is_some() {
+                WINHTTP_ACCESS_TYPE_NAMED_PROXY
+            } else {
+                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+            },
+            proxy.as_ref().map_or(null(), |p| p.as_ptr()),
             null(),
             0,
         ))?;
-        WinHttpSetTimeouts(session.0, 5000, 8000, 8000, 15000);
+        if proxy.is_some() {
+            WinHttpSetTimeouts(session.0, 1500, 2000, 2500, 3500);
+        } else {
+            WinHttpSetTimeouts(session.0, 5000, 8000, 8000, 15000);
+        }
         let c = Http::new(WinHttpConnect(
             session.0,
             host.as_ptr(),
@@ -197,7 +216,11 @@ pub(crate) fn get_https(u: &Url, limit: usize) -> R<String> {
             null(),
             WINHTTP_FLAG_SECURE,
         ))?;
-        let policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+        let policy = if proxy.is_some() {
+            WINHTTP_OPTION_REDIRECT_POLICY_NEVER
+        } else {
+            WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP
+        };
         if WinHttpSetOption(
             req.0,
             WINHTTP_OPTION_REDIRECT_POLICY,

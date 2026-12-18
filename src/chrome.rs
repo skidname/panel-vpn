@@ -44,7 +44,7 @@ pub fn caption_divider(c: &Canvas, width: f32) {
     );
 }
 
-pub fn caption_button(c: &Canvas, r: Rect, close: bool, hot: f32) {
+pub fn caption_button(c: &Canvas, r: Rect, center_y: f32, close: bool, hot: f32) {
     if hot > 0. {
         c.rounded(r, 0., mix(c.bg, c.hi, hot));
     }
@@ -52,7 +52,7 @@ pub fn caption_button(c: &Canvas, r: Rect, close: bool, hot: f32) {
         c,
         if close { Icon::Close } else { Icon::Minimize },
         r.0 + r.2 * 0.5,
-        r.1 + r.3 * 0.5,
+        center_y,
         mix(c.muted, c.ink, hot),
     );
 }

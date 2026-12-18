@@ -27,6 +27,112 @@ impl Flags {
             (status == 0).then(|| Self { bitmap: atlas })
         }
     }
+    // Sample one emoji from the in-memory atlas; GDI+ writes into our own
+    // fixed-size buffer. The original bitmap remains the static fallback.
+    fn cloth(&self, tile: usize) -> Option<Vec<u32>> {
+        if tile >= 256 {
+            return None;
+        }
+        let mut pixels = vec![0u32; 64 * 64];
+        let rect = windows_sys::Win32::Graphics::GdiPlus::Rect {
+            X: (tile % 16 * 80 + 8) as i32,
+            Y: (tile / 16 * 80 + 8) as i32,
+            Width: 64,
+            Height: 64,
+        };
+        let mut data = BitmapData {
+            Width: 64,
+            Height: 64,
+            Stride: 256,
+            PixelFormat: 0xe200b,
+            Scan0: pixels.as_mut_ptr().cast(),
+            Reserved: 0,
+        };
+        unsafe {
+            if GdipBitmapLockBits(
+                self.bitmap,
+                &rect,
+                (ImageLockModeRead | ImageLockModeUserInputBuf) as u32,
+                0xe200b,
+                &mut data,
+            ) != 0
+            {
+                return None;
+            }
+            GdipBitmapUnlockBits(self.bitmap, &mut data);
+        }
+        Some(pixels)
+    }
+
+    pub fn wave(
+        &self,
+        c: &Canvas,
+        tile: usize,
+        old: Option<usize>,
+        center: (f32, f32),
+        radius: f32,
+        age: f32,
+    ) {
+        let (x, y) = center;
+        let Some(current) = self.cloth(tile) else {
+            return self.draw(c, tile, x, y, radius);
+        };
+        let prev = old
+            .filter(|id| *id != tile && age < 0.34)
+            .and_then(|id| self.cloth(id));
+        let n = (radius.min(10.) * 2. * c.scale()).round() as i32;
+        let pad = (n + 4) / 5;
+        let h = n + 2 * pad;
+        let mut frame = vec![0u32; (h * n) as usize];
+        let envelope = (age * 7.).min(1.) * ((0.92 - age) * 3.2).clamp(0., 1.);
+        let reveal = (age / 0.34).clamp(0., 1.);
+        let reveal = reveal * reveal * (3. - 2. * reveal);
+        // The hoist is fixed. Sample the travelling fold at 3x resolution,
+        // varying both the surface normal and the height towards the free edge.
+        for ix in 0..n {
+            for sx in 0..3 {
+                let u = (ix as f32 + (sx as f32 + 0.5) / 3.) / n as f32;
+                let (slope, normal) = (u * 6.4 - age * 10.).sin_cos();
+                let wave = envelope * u;
+                let lift = wave * slope * 0.115;
+                let src_x = ((u + normal * wave * 0.036) * 64.).floor() as i32;
+                if !(0..64).contains(&src_x) {
+                    continue;
+                }
+                let light = 1. + normal * wave * 0.18;
+                let cloth = prev.as_ref().filter(|_| u > reveal).unwrap_or(&current);
+                for iy in 0..h {
+                    for sy in 0..3 {
+                        let v = ((iy - pad) as f32 + (sy as f32 + 0.5) / 3.) / n as f32;
+                        let src_y = ((v - lift) * 64.).floor() as i32;
+                        if !(0..64).contains(&src_y) {
+                            continue;
+                        }
+                        let pixel = cloth[(src_y * 64 + src_x) as usize];
+                        let a = pixel >> 24;
+                        if a == 0 {
+                            continue;
+                        }
+                        let channel = |shift: u32| {
+                            ((((pixel >> shift) & 255) as f32 * light).round() as u32).min(a) / 9
+                        };
+                        frame[(iy * n + ix) as usize] +=
+                            (a / 9) << 24 | channel(16) << 16 | channel(8) << 8 | channel(0);
+                    }
+                }
+            }
+        }
+        unsafe {
+            c.blit(
+                &mut frame,
+                (x * c.scale() - n as f32 * 0.5).round() as i32,
+                (y * c.scale() - h as f32 * 0.5).round() as i32,
+                n,
+                h,
+            );
+        }
+    }
+
     pub fn draw(&self, c: &Canvas, tile: usize, x: f32, y: f32, radius: f32) {
         let sx = (tile % 16 * 80 + 8) as f32;
         let sy = (tile / 16 * 80 + 8) as f32;
@@ -350,7 +456,7 @@ impl Canvas {
             GdipFillPath(self.g, brush.cast(), path);
             GdipDeleteBrush(brush.cast());
             let mut pen = null_mut();
-            GdipCreatePen1(self.line, 1., UnitWorld, &mut pen);
+            GdipCreatePen1(fade(self.line, 112), 1. / self.scale, UnitWorld, &mut pen);
             // Stroke only the upper contour, leaving the page open below.
             let mut state = 0;
             GdipSaveGraphics(self.g, &mut state);

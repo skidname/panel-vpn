@@ -40,6 +40,18 @@ impl App {
         Rect(w - 144. - 114. * t + width * i as f32, y, width, h)
     }
 
+    // Keep the system buttons clickable up to the window edge while their
+    // glyphs settle on the same axis as the four application controls.
+    fn icon_center_y(&self, i: usize) -> f32 {
+        let (top, height) = self.tab_row();
+        let row = top + height * 0.5;
+        if i < 4 {
+            return row;
+        }
+        let caption = self.tool_rect(i).3 * 0.5;
+        caption + (row - caption) * self.merged()
+    }
+
     pub unsafe fn update_tooltips(&mut self) {
         let init = self.tips.is_null();
         if init {
@@ -99,15 +111,35 @@ impl App {
                 crate::paint::fade(c.line, (line * 112.) as u32),
             );
         }
+        let merged = self.merged();
+        if merged > 0. {
+            let settings = self.tool_rect(3);
+            let center = (settings.0 + settings.2 + self.tool_rect(4).0) * 0.5;
+            let scale = c.scale();
+            let width = (2. * scale).round();
+            let height = (12. * scale).round();
+            let start = |mid: f32, size: f32| ((mid * scale - size * 0.5).round() - 0.5) / scale;
+            c.rounded(
+                Rect(
+                    start(center, width),
+                    start(self.icon_center_y(3), height),
+                    width / scale,
+                    height / scale,
+                ),
+                width * 0.5 / scale,
+                crate::paint::fade(c.line, (merged * 180.) as u32),
+            );
+        }
         for (i, (a, _)) in ITEMS.into_iter().enumerate() {
             let r = self.tool_rect(i);
+            let cy = self.icon_center_y(i);
             let hot = if a == Act::Settings && self.page == 4 || self.press == Some(a) {
                 1.
             } else {
                 self.heat(a)
             };
             match a {
-                Act::Min | Act::Close => chrome::caption_button(c, r, a == Act::Close, hot),
+                Act::Min | Act::Close => chrome::caption_button(c, r, cy, a == Act::Close, hot),
                 _ => {
                     let icon = match a {
                         Act::Compact if self.small => Icon::Expand,
@@ -118,13 +150,7 @@ impl App {
                         Act::Settings => Icon::Settings,
                         _ => unreachable!(),
                     };
-                    chrome::icon(
-                        c,
-                        icon,
-                        r.0 + r.2 * 0.5,
-                        r.1 + r.3 * 0.5,
-                        mix(c.muted, c.ink, hot),
-                    );
+                    chrome::icon(c, icon, r.0 + r.2 * 0.5, cy, mix(c.muted, c.ink, hot));
                 }
             }
             if register {
@@ -196,6 +222,11 @@ mod tests {
             assert_eq!(a.hit(w - 41., 1.), Some(Act::Min));
             assert_eq!(a.hit(w / 2., 9.), None);
             assert_eq!(a.tool_rect(3).1, a.tab_rect(0).1);
+            if mini {
+                assert!(a.icon_center_y(4) < a.icon_center_y(3));
+            } else {
+                assert!((1..6).all(|i| a.icon_center_y(i) == a.icon_center_y(0)));
+            }
         }
     }
 }

@@ -157,8 +157,7 @@ unsafe fn render(a: &mut App, dc: HDC, area: RECT) {
             .progress_region()
             .filter(|r| !a.hits.is_empty() && EqualRect(&area, &physical_rect(*r, a.scale)) != 0)
         {
-            c.rounded(r, 0., c.bg);
-            a.status_only(&c);
+            a.draw_progress(&c, r);
         } else {
             a.draw(&c);
         }
@@ -474,10 +473,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRE
             }
             WM_TIMER | WM_ENGINE_EVENT => {
                 let changed = a.poll();
-                if IsWindowVisible(hwnd) != 0
-                    && IsIconic(hwnd) == 0
-                    && (changed || wp == 2 && a.ticking())
-                {
+                if IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 && (changed || a.clock_due()) {
                     redraw(hwnd)
                 }
             }
@@ -739,7 +735,6 @@ unsafe fn run() {
     ShowWindow(hwnd, SW_SHOWNORMAL);
     UpdateWindow(hwnd);
     SetTimer(hwnd, 1, 250, None);
-    SetTimer(hwnd, 2, 1000, None);
     let mut msg: MSG = zeroed();
     let mut frames = Frames::new();
     while frames.next_message(hwnd, &mut msg) {

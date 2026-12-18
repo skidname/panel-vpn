@@ -160,25 +160,28 @@ fn prepare_endpoint(cfg: &mut Value) -> R<()> {
     if server.trim_matches(['[', ']']).parse::<IpAddr>().is_ok() {
         return Ok(());
     }
+    let ips = resolve_endpoint(&server)?;
+    apply_endpoint(cfg, 0, &server, &ips)
+}
+
+fn resolve_endpoint(server: &str) -> R<Vec<IpAddr>> {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    let hostname = server.clone();
+    let hostname = server.to_owned();
     thread::spawn(move || {
         let addrs = (hostname.as_str(), 0)
             .to_socket_addrs()
             .map(|list| list.map(|s| s.ip()).collect::<Vec<_>>());
         let _ = tx.send(addrs);
     });
-    let ips = rx
-        .recv_timeout(Duration::from_secs(5))
+    rx.recv_timeout(Duration::from_secs(5))
         .map_err(|_| "DNS не ответил при поиске VPN-сервера")?
-        .map_err(|_| "Windows не нашла адрес VPN-сервера")?;
-    apply_endpoint(cfg, &server, &ips)
+        .map_err(|_| "Windows не нашла адрес VPN-сервера")
 }
-fn apply_endpoint(cfg: &mut Value, server: &str, ips: &[IpAddr]) -> R<()> {
+fn apply_endpoint(cfg: &mut Value, index: usize, server: &str, ips: &[IpAddr]) -> R<()> {
     match ips {
         [] => Err("У VPN-сервера нет доступных адресов"),
         [ip] => {
-            let out = &mut cfg["outbounds"][0];
+            let out = &mut cfg["outbounds"][index];
             if out["tls"]["enabled"] == true
                 && out["tls"]["server_name"].as_str().is_none_or(str::is_empty)
             {
@@ -196,14 +199,18 @@ fn apply_endpoint(cfg: &mut Value, server: &str, ips: &[IpAddr]) -> R<()> {
             } else {
                 "prefer_ipv4"
             };
+            let tag = if index == 0 {
+                "endpoint".to_owned()
+            } else {
+                format!("endpoint{index}")
+            };
             cfg["dns"]["servers"]
                 .as_array_mut()
                 .ok_or(FAIL)?
                 .push(json!({
-                    "type":"hosts","tag":"endpoint","predefined":{(server):ips}
+                    "type":"hosts","tag":tag,"predefined":{(server):ips}
                 }));
-            cfg["outbounds"][0]["domain_resolver"] =
-                json!({"server":"endpoint","strategy":strategy});
+            cfg["outbounds"][index]["domain_resolver"] = json!({"server":tag,"strategy":strategy});
             Ok(())
         }
     }
@@ -318,6 +325,43 @@ impl Controller {
     }
 }
 
+fn prepare_probes(cfg: &mut Value) {
+    // Resolve each distinct server once per batch. A failed lookup must not
+    // prevent the other profiles from being measured.
+    let mut pending = std::collections::HashMap::<String, Vec<usize>>::new();
+    for (i, p) in cfg["outbounds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        if let Some(host) = p["server"]
+            .as_str()
+            .filter(|s| s.trim_matches(['[', ']']).parse::<IpAddr>().is_err())
+        {
+            pending.entry(host.into()).or_default().push(i);
+        }
+    }
+    thread::scope(|scope| {
+        let jobs: Vec<_> = pending
+            .into_iter()
+            .map(|(host, ids)| {
+                scope.spawn(move || {
+                    let result = resolve_endpoint(&host);
+                    (host, ids, result)
+                })
+            })
+            .collect();
+        for job in jobs {
+            if let Ok((host, ids, Ok(ips))) = job.join() {
+                for i in ids {
+                    let _ = apply_endpoint(cfg, i, &host, &ips);
+                }
+            }
+        }
+    });
+}
+
 fn probe_config(profiles: &[Value], port: u16, ctrl: u16, key: &str) -> Value {
     let mut cfg = config(&profiles[0], Mode::Local, port, ctrl, key);
     // Only the authenticated loopback controller is listening. No proxy
@@ -339,17 +383,61 @@ fn probe_config(profiles: &[Value], port: u16, ctrl: u16, key: &str) -> Value {
     cfg
 }
 
+// A trace request must use the exact outbound being tested. This dedicated
+// loopback listener accepts CONNECT only for the HTTPS location endpoint.
+fn add_trace_route(cfg: &mut Value, port: u16, outbound: &str) {
+    let tag = format!("trace-{port}");
+    cfg["inbounds"].as_array_mut().unwrap().push(json!({
+        "type":"http","tag":tag,"listen":"127.0.0.1","listen_port":port
+    }));
+    let rules = cfg["route"]
+        .as_object_mut()
+        .unwrap()
+        .entry("rules")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .unwrap();
+    rules.insert(0, json!({"inbound":tag,"action":"reject"}));
+    rules.insert(0,json!({"inbound":tag,"domain":"www.cloudflare.com","port":443,"action":"route","outbound":outbound}));
+}
+
 impl Core {
     pub fn controller(&self) -> Controller {
         self.control.clone()
     }
-    pub fn probes(exe: PathBuf, profiles: &[Value]) -> R<Self> {
+    pub fn probes(
+        exe: PathBuf,
+        profiles: &[Value],
+        locate: &[bool],
+    ) -> R<(Self, Vec<Option<u16>>)> {
         if profiles.is_empty() {
             return Err(FAIL);
         }
-        Self::launch(exe, None, |port, ctrl, key| {
-            Ok(probe_config(profiles, port, ctrl, key))
-        })
+        let reservations: Vec<_> = (0..profiles.len())
+            .map(|i| {
+                if locate.get(i) == Some(&true) {
+                    listen().ok()
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let ports: Vec<_> = reservations
+            .iter()
+            .map(|r| r.as_ref()?.local_addr().ok().map(|a| a.port()))
+            .collect();
+        let core = Self::launch(exe, None, |port, ctrl, key| {
+            let mut cfg = probe_config(profiles, port, ctrl, key);
+            prepare_probes(&mut cfg);
+            for (i, p) in ports.iter().enumerate() {
+                if let Some(p) = p {
+                    add_trace_route(&mut cfg, *p, &format!("probe{i}"));
+                }
+            }
+            drop(reservations);
+            Ok(cfg)
+        })?;
+        Ok((core, ports))
     }
     pub fn alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
@@ -369,6 +457,7 @@ impl Core {
         tx: Sender<Sample>,
         journal: Journal,
         latency_window: Option<usize>,
+        locate: Option<crate::country::ExitProbe>,
     ) -> R<Self> {
         if mode == Mode::Tun && !admin() {
             return Err("Для TUN откройте приложение от имени администратора");
@@ -376,6 +465,9 @@ impl Core {
         let mut core = Self::launch(exe, Some((journal, serial)), |port, ctrl, key| {
             let mut cfg = config(&profile["out"], mode, port, ctrl, key);
             prepare_endpoint(&mut cfg)?;
+            if mode == Mode::Tun && locate.is_some() {
+                add_trace_route(&mut cfg, port, "tunnel");
+            }
             Ok(cfg)
         })?;
         if mode == Mode::Proxy {
@@ -387,10 +479,14 @@ impl Core {
         thread::spawn(move || traffic(stats.port, stats.token, serial, tx2));
         if let Some(hwnd) = latency_window {
             let controller = core.controller();
+            let port = core.port;
             thread::spawn(move || {
                 let latency = controller.delay();
                 if tx.send(Sample::Latency(serial, latency)).is_ok() {
                     crate::wake_window(hwnd);
+                    if let Some(probe) = locate.filter(|_| latency.is_some()) {
+                        probe.check(port);
+                    }
                 }
             });
         }
@@ -496,6 +592,31 @@ impl Core {
 mod tests {
     use super::*;
     #[test]
+    fn exit_route_is_limited_to_https_and_its_own_profile() {
+        let out = json!({"type":"socks","tag":"tunnel","server":"node.example","server_port":1080});
+        let mut cfg = probe_config(&[out.clone(), out], 9000, 9001, "secret");
+        let ips = ["192.0.2.1".parse().unwrap(), "2001:db8::1".parse().unwrap()];
+        for i in [0, 1] {
+            apply_endpoint(&mut cfg, i, "node.example", &ips).unwrap();
+            add_trace_route(&mut cfg, 9100 + i as u16, &format!("probe{i}"));
+        }
+        assert_ne!(
+            cfg["outbounds"][0]["domain_resolver"],
+            cfg["outbounds"][1]["domain_resolver"]
+        );
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        for (i, pair) in rules.chunks_exact(2).rev().enumerate() {
+            let listener = &cfg["inbounds"][i];
+            assert_eq!(listener["listen"], "127.0.0.1");
+            assert_eq!(pair[0]["inbound"], listener["tag"]);
+            assert_eq!(pair[0]["domain"], "www.cloudflare.com");
+            assert_eq!(pair[0]["port"], 443);
+            assert_eq!(pair[0]["outbound"], cfg["outbounds"][i]["tag"]);
+            assert_eq!(pair[1]["inbound"], listener["tag"]);
+            assert_eq!(pair[1]["action"], "reject");
+        }
+    }
+    #[test]
     fn probes_have_distinct_routes_and_no_system_listener() {
         let a = json!({"type":"socks","tag":"tunnel","server":"127.0.0.1","server_port":1080});
         let mut b = a.clone();
@@ -558,7 +679,7 @@ mod tests {
         }
         let exe = PathBuf::from(std::env::var_os("PANEL_TEST_CORE").unwrap());
         let profiles = [responder(40), responder(550), json!({"type":"block"})];
-        let client = Core::probes(exe, &profiles).unwrap();
+        let (client, _) = Core::probes(exe, &profiles, &[]).unwrap();
         let url = CHECK_URL;
         let a = client.control.check("probe0", url);
         let b = client.control.check("probe1", url);
@@ -603,7 +724,7 @@ mod tests {
         let out = json!({"type":"vless","tag":"tunnel","server":"node.example","server_port":443,
             "tls":{"enabled":true,"server_name":"sni.example","reality":{"enabled":true}}});
         let mut cfg = config(&out, Mode::Tun, 13000, 13001, "test");
-        apply_endpoint(&mut cfg, "node.example", &["192.0.2.3".parse().unwrap()]).unwrap();
+        apply_endpoint(&mut cfg, 0, "node.example", &["192.0.2.3".parse().unwrap()]).unwrap();
         assert_eq!(cfg["outbounds"][0]["server"], "192.0.2.3");
         assert_eq!(cfg["outbounds"][0]["tls"], out["tls"]);
         assert_eq!(out["server"], "node.example");
@@ -617,9 +738,9 @@ mod tests {
     fn bootstrap_keeps_all_candidates_on_dual_stack() {
         let out = json!({"type":"socks","tag":"tunnel","server":"node.example","server_port":1080});
         let mut cfg = config(&out, Mode::Local, 13000, 13001, "test");
-        assert!(apply_endpoint(&mut cfg, "node.example", &[]).is_err());
+        assert!(apply_endpoint(&mut cfg, 0, "node.example", &[]).is_err());
         let ips = ["2001:db8::1".parse().unwrap(), "192.0.2.1".parse().unwrap()];
-        apply_endpoint(&mut cfg, "node.example", &ips).unwrap();
+        apply_endpoint(&mut cfg, 0, "node.example", &ips).unwrap();
         assert_eq!(
             cfg["dns"]["servers"][1]["predefined"]["node.example"],
             json!(ips)

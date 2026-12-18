@@ -5,6 +5,9 @@ pub(super) struct Progress {
     started: Instant,
 }
 impl Progress {
+    pub(super) fn elapsed(self) -> f32 {
+        self.started.elapsed().as_secs_f32()
+    }
     pub(super) fn new() -> Self {
         Self {
             started: Instant::now(),
@@ -19,6 +22,72 @@ enum Status {
     Connected,
     Failed,
     Busy,
+}
+
+const ROLL: f32 = 0.21;
+use super::session::{accent, track, Verified};
+
+#[derive(Default)]
+pub(super) struct Clock {
+    seconds: u64,
+    roll: Option<Instant>,
+}
+
+impl Clock {
+    // Start on the first visible frame of a new second. A restored window
+    // jumps straight to the current reading instead of replaying missed ticks.
+    fn sample(&mut self, seconds: u64, now: Instant, motion: bool) -> f32 {
+        if self.seconds != seconds {
+            self.roll = (motion && seconds == self.seconds + 1).then_some(now);
+            self.seconds = seconds;
+        }
+        if !motion {
+            self.roll = None;
+        }
+        let Some(start) = self.roll else { return 1. };
+        let t = (now.duration_since(start).as_secs_f32() / ROLL).min(1.);
+        t * t * (3. - 2. * t)
+    }
+}
+
+fn digits(c: &Canvas, mid: f32, y: f32, seconds: u64, roll: f32, size: f32) {
+    let time = |t: u64| format!("{:02}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60);
+    let s = time(seconds);
+    let prev = time(seconds.saturating_sub(1));
+    let size = size.min(245. / (0.61 * (s.len() - 2) as f32 + 0.54));
+    let pitch = 0.61 * size;
+    let gap = size * 0.27;
+    let mut x = mid - ((s.len() - 2) as f32 * pitch + 2. * gap) * 0.5;
+    for (i, b) in s.bytes().enumerate() {
+        if b == b':' {
+            for dy in [-0.16, 0.16] {
+                c.dot(x + gap * 0.5, y + size * dy, size * 0.058, c.muted);
+            }
+            x += gap;
+            continue;
+        }
+        let draw = |digit: &str, dy: f32, alpha: f32| {
+            c.center(
+                digit,
+                Rect(x + (pitch - size) * 0.5, y + dy - size * 0.5, size, size),
+                size,
+                true,
+                crate::paint::fade(c.ink, (255. * alpha) as u32),
+            )
+        };
+        if roll < 1. && prev.len() == s.len() && prev.as_bytes()[i] != b {
+            c.clipped(
+                Rect(x - 1., y - size * 0.44, pitch + 2., size * 0.88),
+                || {
+                    draw(&prev[i..i + 1], -roll * size * 0.82, 1. - roll);
+                    draw(&s[i..i + 1], (1. - roll) * size * 0.82, roll);
+                },
+            );
+        } else {
+            draw(&s[i..i + 1], 0., 1.);
+        }
+        x += pitch;
+    }
 }
 
 fn levels(state: Status, age: f32, animate: bool) -> [f32; 6] {
@@ -58,13 +127,21 @@ fn levels(state: Status, age: f32, animate: bool) -> [f32; 6] {
 impl App {
     pub(super) fn sync_progress(&mut self) {
         // The worker and latency probe can complete in either order.
-        if self.progress.is_some()
-            && (self.test_failed
-                || (!self.active() && !self.busy)
-                || (self.active() && self.delay.is_some()))
+        let Some(progress) = self.progress else {
+            return;
+        };
+        if self.test_failed
+            || (!self.active() && !self.busy)
+            || (self.active() && self.delay.is_some())
         {
-            self.progress = None;
             self.status_at = Instant::now();
+            self.progress = None;
+            if self.active() && !self.test_failed && self.delay.is_some() && self.motion {
+                self.verified = Some(Verified {
+                    at: self.status_at,
+                    spin: 0.45 + progress.elapsed() * 3.2 + self.heat(Act::Main) * 0.92,
+                });
+            }
         }
     }
 
@@ -72,7 +149,7 @@ impl App {
         self.progress.is_some()
     }
     pub(super) fn progress_animating(&self) -> bool {
-        self.page == 0 && self.connecting()
+        self.page == 0 && (self.connecting() || self.finishing(0.))
     }
 
     pub(super) fn status_animating(&self, extra: f32) -> bool {
@@ -88,23 +165,73 @@ impl App {
                 < 0.78 + extra
     }
 
+    // Reuse the engine poll. A separate one-second UI timer would drift
+    // relative to the connection start and could skip ticks during a hover.
+    pub fn clock_due(&self) -> bool {
+        self.page == 0
+            && self.active()
+            && !self.connecting()
+            && self.clock.seconds != self.at.elapsed().as_secs()
+    }
+
+    pub(super) fn clock_animating(&self, extra: f32) -> bool {
+        self.page == 0
+            && self.motion
+            && self
+                .clock
+                .roll
+                .is_some_and(|t| t.elapsed().as_secs_f32() < ROLL + extra)
+    }
+
     pub fn progress_region(&self) -> Option<Rect> {
         if self.page != 0
             || self.in_transition()
             || self.choosing
+            || (self.picker && self.small)
             || self.menu_animating(0.06)
-            || !(self.connecting() || self.status_animating(0.06))
+            || self.selection_animating(0.06)
+            || !(self.connecting()
+                || self.finishing(0.06)
+                || self.status_animating(0.06)
+                || self.clock_animating(0.06))
             || self.hover_at.elapsed().as_millis() < 160
             || self.tab_from.2 > 0. && self.tab_at.elapsed().as_secs_f32() < TAB_TIME + 0.02
             || (self.active() && !self.small && self.at.elapsed().as_secs_f32() < 1.25)
         {
             return None;
         }
-        let y = overview::Layout::new(self.small).status;
-        Some(Rect(self.size().0 * 0.5 - 136., y - 2., 272., 32.))
+        let grid = overview::Layout::new(self.small);
+        let bottom = if self.connecting() || self.finishing(0.06) {
+            grid.connect + 52.
+        } else {
+            grid.timer + 30.
+        };
+        Some(Rect(
+            self.size().0 * 0.5 - 171.,
+            grid.status - 4.,
+            342.,
+            bottom - grid.status + 4.,
+        ))
     }
 
-    pub fn status_only(&self, c: &Canvas) {
+    pub fn draw_progress(&mut self, c: &Canvas, region: Rect) {
+        let grid = overview::Layout::new(self.small);
+        let mid = self.size().0 * 0.5;
+        // The server shortcuts between the two areas stay in the back buffer.
+        c.rounded(
+            Rect(region.0, region.1, region.2, grid.timer + 30. - region.1),
+            0.,
+            c.bg,
+        );
+        self.connection_header(c);
+        if region.1 + region.3 > grid.connect {
+            let action = overview::Layout::button(mid, grid.connect);
+            c.rounded(action.shrink(-3.), 0., c.bg);
+            self.draw_action(c, action);
+        }
+    }
+
+    pub fn connection_header(&mut self, c: &Canvas) {
         let layout = overview::Layout::at(self.expansion());
         let mid = self.size().0 / 2.;
         let now = Instant::now();
@@ -124,61 +251,88 @@ impl App {
         } else {
             Status::Connected
         };
-        self.status_badge(c, state, age, mid, layout.status);
-    }
-    pub fn connection_header(&self, c: &Canvas) {
-        self.status_only(c);
-        let layout = overview::Layout::at(self.expansion());
-        let mid = self.size().0 / 2.;
-        let t = if self.active() && !self.connecting() {
+        let seconds = if self.active() && !self.connecting() {
             self.at.elapsed().as_secs()
         } else {
             0
         };
-        let timer = format!("{:02}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60);
-        c.center(
-            &timer,
-            Rect(mid - 200., layout.timer - 36., 400., 72.),
-            52. + 12. * self.expansion(),
-            false,
-            c.ink,
+        let roll = self.clock.sample(seconds, now, self.motion);
+        let height = self.responsive(84., 92.);
+        let width = self.responsive(278., 320.);
+        let cy = layout.status + height * 0.5;
+        let (title, color) = match state {
+            Status::Connecting => (
+                "Подключение",
+                if self.dark { 0xff91cff9 } else { 0xff185a90 },
+            ),
+            Status::Connected => ("Подключено", accent(self.dark)),
+            Status::Idle => ("Отключено", c.muted),
+            Status::Failed => (
+                "Проверка не прошла",
+                if self.dark { 0xffff8981 } else { 0xffb6202d },
+            ),
+            Status::Busy => ("Подождите…", c.muted),
+        };
+        let runner = match state {
+            Status::Connected => Some(((seconds % 60) as f32 / 60. - (1. - roll) / 60., color)),
+            Status::Connecting => Some((if self.motion { age * 0.56 } else { 0. }, color)),
+            _ => None,
+        };
+        track(
+            c,
+            Rect(mid - width * 0.5, layout.status, width, height),
+            runner,
         );
-    }
-
-    fn status_badge(&self, c: &Canvas, state: Status, age: f32, mid: f32, top: f32) {
-        let title = match state {
-            Status::Connecting => "Подключение",
-            Status::Busy => "Подождите…",
-            Status::Failed => "Проверка не прошла",
-            Status::Connected => "Подключено",
-            Status::Idle => "Отключено",
-        };
-        let w = c.width(title, 14., true).ceil();
-        let x = mid - (w + 54.) / 2.;
-        let (bg, fg) = match (state, self.dark) {
-            (Status::Failed, true) => (0xff361e1e, 0xffff8981),
-            (Status::Failed, false) => (0xffffeeee, 0xffb6202d),
-            (Status::Connected, true) => (0xff122a22, 0xff65e3ae),
-            (Status::Connected, false) => (0xffe2f8ed, 0xff08754a),
-            (Status::Connecting, true) => (0xff172732, 0xff91cff9),
-            (Status::Connecting, false) => (0xffe7f3ff, 0xff185a90),
-            _ => (c.card, mix(c.muted, c.ink, 0.42)),
-        };
-        c.rounded(Rect(x, top, w + 54., 28.), 14., bg);
+        digits(c, mid, cy - 10., seconds, roll, self.responsive(28., 32.));
+        let label = c.width(title, 13., true).ceil();
+        let x = mid - (label + 25.) * 0.5;
+        let y = cy + self.responsive(17., 19.);
         for (i, h) in levels(state, age, self.motion).into_iter().enumerate() {
-            c.rounded(
-                Rect(x + 13. + i as f32 * 3.5, top + 14. - h / 2., 2., h),
-                1.,
-                fg,
-            );
+            let h = h * 0.8;
+            c.rounded(Rect(x + i as f32 * 3., y - h * 0.5, 1.7, h), 0.85, color);
         }
-        c.center(title, Rect(x + 39., top, w + 2., 28.), 14., true, fg);
+        c.center(title, Rect(x + 25., y - 10., label, 20.), 13., true, color);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clock_rolls_once_at_minute_boundary_and_skips_missed_ticks() {
+        let mut clock = Clock::default();
+        let now = Instant::now();
+        assert_eq!(clock.sample(59, now, true), 1.);
+        assert_eq!(clock.sample(60, now, true), 0.);
+        let half = now + Duration::from_millis(105);
+        assert!((clock.sample(60, half, true) - 0.5).abs() < 0.001);
+        let end = now + Duration::from_millis(210);
+        assert_eq!(clock.sample(60, end, true), 1.);
+        assert_eq!(clock.sample(360_000, end, true), 1.);
+        assert_eq!(clock.sample(360_001, end, false), 1.);
+        assert!(clock.roll.is_none());
+        assert_eq!(clock.sample(0, end, true), 1.);
+    }
+
+    #[test]
+    fn ticking_repaints_the_clock_without_overlapping_the_picker() {
+        let mut a = App::new();
+        a.motion = true;
+        for small in [true, false] {
+            a.small = small;
+            a.clock = Clock::default();
+            a.clock.sample(1, Instant::now(), true);
+            assert!(a.animating());
+            assert!(!a.header_only());
+            let r = a.progress_region().unwrap();
+            let grid = overview::Layout::new(small);
+            assert!(r.1 + r.3 >= grid.timer + 26.);
+            assert!(r.1 + r.3 < if small { grid.server } else { grid.shortcuts });
+            a.reset();
+            assert!(!a.animating());
+        }
+    }
+
     #[test]
     fn one_signal_for_all_connection_states() {
         for state in [Status::Idle, Status::Connected, Status::Connecting] {
@@ -214,6 +368,7 @@ mod tests {
     #[test]
     fn errors_end_progress_and_old_probes_do_not() {
         let mut a = App::new();
+        a.motion = true;
         a.data = json!({"profiles":[{"label":"Test"}]});
         a.selected = 0;
         a.busy = true;
@@ -227,6 +382,7 @@ mod tests {
         a.samples.0.send(Sample::Latency(a.serial, None)).unwrap();
         a.poll();
         assert!(a.test_failed);
+        assert!(a.verified.is_none());
         assert!(a.progress.is_none());
         a.reset();
         a.progress = Some(Progress::new());
@@ -237,6 +393,7 @@ mod tests {
         a.poll();
         assert!(a.progress.is_none());
         assert!(!a.busy);
+        assert!(a.verified.is_none());
         assert_eq!(a.message(), "Не удалось подключиться");
     }
 }

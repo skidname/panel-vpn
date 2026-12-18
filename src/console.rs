@@ -228,7 +228,7 @@ impl View {
             let close = a == Action::Close;
             let r = chrome::caption_rect(WIDTH, close);
             let hot = self.hover == Some(a) || self.press == Some(a);
-            chrome::caption_button(c, r, close, if hot { 1. } else { 0. });
+            chrome::caption_button(c, r, r.1 + r.3 * 0.5, close, if hot { 1. } else { 0. });
             self.hits.push((r, a));
         }
         let y = 60.;

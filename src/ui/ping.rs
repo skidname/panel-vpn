@@ -30,18 +30,27 @@ pub(super) struct Pings {
 
 fn batch(
     exe: &std::path::Path,
-    items: &[(usize, Value)],
+    items: &[(usize, Value, Option<crate::country::ExitProbe>)],
     tx: &Sender<(usize, Option<u64>)>,
 ) -> bool {
-    let profiles: Vec<_> = items.iter().map(|(_, out)| out.clone()).collect();
-    match Core::probes(exe.to_owned(), &profiles) {
-        Ok(core) => std::thread::scope(|scope| {
+    let profiles: Vec<_> = items.iter().map(|(_, out, _)| out.clone()).collect();
+    let locate: Vec<_> = items.iter().map(|(_, _, probe)| probe.is_some()).collect();
+    match Core::probes(exe.to_owned(), &profiles, &locate) {
+        Ok((core, ports)) => std::thread::scope(|scope| {
             let mut tasks = Vec::new();
-            for (id, (profile, _)) in items.iter().enumerate() {
+            for (id, (profile, _, probe)) in items.iter().enumerate() {
                 let control = core.controller();
-                tasks.push(
-                    scope.spawn(move || tx.send((*profile, control.check_profile(id))).is_ok()),
-                );
+                let port = ports[id];
+                tasks.push(scope.spawn(move || {
+                    let delay = control.check_profile(id);
+                    if tx.send((*profile, delay)).is_err() {
+                        return false;
+                    }
+                    if let (Some(probe), Some(port), Some(_)) = (probe, port, delay) {
+                        probe.check(port);
+                    }
+                    true
+                }));
             }
             tasks.into_iter().all(|t| t.join().unwrap_or(false))
         }),
@@ -57,6 +66,7 @@ fn batch(
 impl Pings {
     pub(super) fn start(
         items: &[Value],
+        countries: &Countries,
         session: u64,
         active: Option<(usize, engine::Controller)>,
     ) -> Self {
@@ -72,7 +82,7 @@ impl Pings {
             }
             // Never deduplicate by address. Two profiles can have different credentials,
             // transports, or routing even when both use the same host and port.
-            jobs.push((i, p["out"].clone()));
+            jobs.push((i, p["out"].clone(), countries.probe(i)));
         }
         let (tx, rx) = channel();
         if let Some((id, controller)) = active {

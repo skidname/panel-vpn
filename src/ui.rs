@@ -1,5 +1,6 @@
 mod connection;
 mod dropdown;
+mod session;
 use dropdown::Menu;
 mod overview;
 mod ping;
@@ -115,6 +116,7 @@ pub struct App {
     pub hits: Vec<(Rect, Act)>,
     data: Value,
     selected: usize,
+    selection: Option<(usize, Instant)>,
     favs: HashSet<usize>,
     mode: Mode,
     pub always_admin: bool,
@@ -132,6 +134,8 @@ pub struct App {
     picker_drag_offset: f32,
     busy: bool,
     progress: Option<connection::Progress>,
+    clock: connection::Clock,
+    verified: Option<session::Verified>,
     notice: String,
     notice_since: Instant,
     confirm: Option<Act>,
@@ -206,6 +210,7 @@ impl App {
             flags: None,
             data,
             selected,
+            selection: None,
             favs,
             mode,
             always_admin: prefs["always_admin"].as_bool().unwrap_or(false),
@@ -221,6 +226,8 @@ impl App {
             picker_drag_offset: 0.,
             busy: false,
             progress: None,
+            clock: connection::Clock::default(),
+            verified: None,
             notice,
             notice_since: Instant::now(),
             confirm: None,
@@ -266,7 +273,9 @@ impl App {
         !self.in_transition()
             && !self.menu_animating(0.06)
             && !self.status_animating(0.06)
-            && !(self.page == 0 && self.progress.is_some())
+            && !self.clock_animating(0.06)
+            && !self.selection_animating(0.06)
+            && !self.progress_animating()
             && self.hover.iter().chain(self.previous.iter()).all(|a| {
                 matches!(
                     a,
@@ -289,6 +298,8 @@ impl App {
             && (self.in_transition()
                 || self.menu_animating(0.)
                 || self.status_animating(0.)
+                || self.clock_animating(0.)
+                || self.selection_animating(0.)
                 || self.progress_animating()
                 || self.hover_at.elapsed().as_millis() < 140
                 || self.tab_from.2 > 0. && self.tab_at.elapsed().as_secs_f32() < TAB_TIME
@@ -394,9 +405,6 @@ impl App {
             }
         }
     }
-    pub fn ticking(&self) -> bool {
-        self.page == 0 && (self.active() || self.progress.is_some() && !self.motion)
-    }
     fn active(&self) -> bool {
         self.core.is_some()
     }
@@ -406,6 +414,10 @@ impl App {
     fn badge(&self, c: &Canvas, i: usize, (x, y): (f32, f32), r: f32, bg: u32, fg: u32) {
         let country = self.countries.get(i);
         if let (Some(flags), Some(country)) = (&self.flags, country) {
+            if let Some((old, age)) = self.flag_motion(i, r > 10.) {
+                flags.wave(c, country.tile, old, (x, y), r, age);
+                return;
+            }
             flags.draw(c, country.tile, x, y, r);
             return;
         }
@@ -627,6 +639,8 @@ impl App {
         }
     }
     fn reset(&mut self) {
+        self.clock = connection::Clock::default();
+        self.verified = None;
         self.serial = self.serial.wrapping_add(1);
         self.progress = None;
         self.history.clear();
@@ -672,6 +686,7 @@ impl App {
             self.goto(0);
         }
         let p = self.items()[self.selected].clone();
+        let locate = self.countries.probe(self.selected);
         self.busy = true;
         self.reset();
         self.progress = Some(connection::Progress::new());
@@ -692,6 +707,7 @@ impl App {
                     samples,
                     journal,
                     Some(hwnd),
+                    locate,
                 )
             });
             let _ = events.send(Event::Started(result));
@@ -739,6 +755,8 @@ impl App {
         let liked: HashSet<String> = self.favs.iter().map(|i| self.title(*i)).collect();
         let skipped = data["skipped"].as_u64().unwrap_or(0);
         self.countries = Countries::new(&data);
+        self.countries.persist();
+        self.selection = None;
         self.data = data;
         self.favs = (0..self.count())
             .filter(|i| liked.contains(&self.title(*i)))
@@ -989,6 +1007,9 @@ impl App {
             Act::Choose(i) => {
                 if i < self.count() {
                     let switch = self.active() && i != self.selected;
+                    if self.motion && self.selected != i {
+                        self.selection = Some((self.selected, Instant::now()));
+                    }
                     self.selected = i;
                     self.remember();
                     if self.picker {
@@ -1051,6 +1072,7 @@ impl App {
                 if !self.pings.checking() {
                     self.pings = ping::Pings::start(
                         self.items(),
+                        &self.countries,
                         self.serial,
                         self.core.as_ref().map(|c| (self.selected, c.controller())),
                     );
@@ -2062,7 +2084,7 @@ mod tests {
         a.action(Act::ShowServers);
         a.action(Act::Choose(3));
         assert!(a.page == 0 && !a.picker && a.selected == 3);
-        for file in ["profiles.dat", "preferences.dat"] {
+        for file in ["profiles.dat", "preferences.dat", "exit-countries.dat"] {
             std::fs::remove_file(profiles::dir().join(file)).unwrap();
         }
     }

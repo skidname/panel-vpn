@@ -1,11 +1,13 @@
-use crate::profiles::wide;
+use crate::profiles::{self, wide};
 use serde_json::Value;
 use std::{
     collections::HashMap,
+    hash::{DefaultHasher, Hash, Hasher},
     net::IpAddr,
     ptr::null_mut,
     sync::{mpsc, LazyLock},
     thread,
+    time::{SystemTime, UNIX_EPOCH},
 };
 use windows_sys::Win32::NetworkManagement::Dns::*;
 
@@ -133,11 +135,15 @@ fn by_ip(ip: IpAddr) -> Option<Country> {
     by_code(utopia_geo::lookup(ip)?.code)
 }
 
-fn detect(profile: &Value, host: &str) -> Option<Country> {
+fn declared(profile: &Value) -> Option<Country> {
     profile["country"]
         .as_str()
         .and_then(|s| by_code(s).or_else(|| from_label(s)))
         .or_else(|| from_label(profile["label"].as_str().unwrap_or_default()))
+}
+
+fn detect(profile: &Value, host: &str) -> Option<Country> {
+    declared(profile)
         .or_else(|| host.parse().ok().and_then(by_ip))
         .or_else(|| {
             // Only inspect a location prefix, never assume the domain suffix is the exit country.
@@ -192,16 +198,69 @@ fn cached_country(host: &str) -> Option<Country> {
     None
 }
 
+const CACHE: &str = "exit-countries.dat";
+const DAY: u64 = 86400;
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+// Two routes can have the same server name, port and entrance IP. Keep the
+// cache keyed by the outbound configuration, independent of list order.
+fn profile_key(profile: &Value) -> String {
+    let mut hash = DefaultHasher::new();
+    profile["out"].hash(&mut hash);
+    format!("{:016x}", hash.finish())
+}
+
+fn trace_country(body: &str) -> Option<Country> {
+    let loc = body.lines().find_map(|s| s.strip_prefix("loc="))?;
+    if loc == "XX" || loc == "T1" {
+        return None;
+    }
+    by_code(loc)
+}
+
+#[derive(Clone)]
+pub struct ExitProbe {
+    index: usize,
+    sender: mpsc::Sender<(usize, Country)>,
+}
+
+impl ExitProbe {
+    pub fn check(&self, port: u16) {
+        if let Ok(body) = profiles::exit_trace(port) {
+            if let Some(country) = trace_country(&body) {
+                let _ = self.sender.send((self.index, country));
+            }
+        }
+    }
+}
+
 pub struct Countries {
     items: Vec<Option<Country>>,
+    keys: Vec<Option<String>>,
+    exits: HashMap<String, (Country, u64)>,
+    exit_tx: mpsc::Sender<(usize, Country)>,
+    exit_rx: mpsc::Receiver<(usize, Country)>,
     tx: mpsc::Sender<(usize, Country)>,
     rx: mpsc::Receiver<(usize, Country)>,
 }
 
 impl Countries {
     pub fn new(data: &Value) -> Self {
+        let cache = profiles::load(CACHE).unwrap_or_default();
+        Self::from_cache(data, &cache, now())
+    }
+    fn from_cache(data: &Value, cache: &Value, time: u64) -> Self {
         let mut pending = HashMap::<String, Vec<usize>>::new();
         let (tx, rx) = mpsc::channel();
+        let (exit_tx, exit_rx) = mpsc::channel();
+        let mut keys = Vec::new();
+        let mut exits = HashMap::new();
         let mut items = Vec::new();
         for p in data["profiles"].as_array().into_iter().flatten() {
             let host = p["out"]["server"]
@@ -209,16 +268,38 @@ impl Countries {
                 .unwrap_or_default()
                 .trim_matches(['[', ']']);
             let country = detect(p, host);
+            let key = (!host.is_empty() && declared(p).is_none()).then(|| profile_key(p));
+            if let Some(k) = &key {
+                let entry = &cache[k];
+                if let (Some(c), Some(stamp)) = (
+                    entry["code"].as_str().and_then(by_code),
+                    entry["time"].as_u64(),
+                ) {
+                    if stamp <= time && time - stamp < 7 * DAY {
+                        exits.insert(k.clone(), (c, stamp));
+                    }
+                }
+            }
             if country.is_none()
+                && !key.as_ref().is_some_and(|k| exits.contains_key(k))
                 && host.len() <= 253
                 && host.contains('.')
                 && host.parse::<IpAddr>().is_err()
             {
                 pending.entry(host.into()).or_default().push(items.len());
             }
+            keys.push(key);
             items.push(country);
         }
-        let table = Self { items, tx, rx };
+        let table = Self {
+            items,
+            keys,
+            exits,
+            exit_tx,
+            exit_rx,
+            tx,
+            rx,
+        };
         if !pending.is_empty() {
             let sender = table.tx.clone();
             thread::spawn(move || {
@@ -236,8 +317,38 @@ impl Countries {
         table
     }
     pub fn get(&self, i: usize) -> Option<Country> {
-        self.items.get(i).copied().flatten()
+        self.keys
+            .get(i)?
+            .as_ref()
+            .and_then(|k| self.exits.get(k))
+            .map(|(c, _)| *c)
+            .or(self.items[i])
     }
+    pub fn probe(&self, i: usize) -> Option<ExitProbe> {
+        let key = self.keys.get(i)?.as_ref()?;
+        if self
+            .exits
+            .get(key)
+            .is_some_and(|(_, time)| now().saturating_sub(*time) < DAY)
+        {
+            return None;
+        }
+        Some(ExitProbe {
+            index: i,
+            sender: self.exit_tx.clone(),
+        })
+    }
+    fn snapshot(&self) -> Value {
+        let mut data = serde_json::json!({});
+        for (k, (c, stamp)) in &self.exits {
+            data[k] = serde_json::json!({"code":c.code,"time":stamp});
+        }
+        data
+    }
+    pub fn persist(&self) {
+        let _ = profiles::save(CACHE, &self.snapshot());
+    }
+
     pub fn retry(&self, i: usize, profile: &Value) {
         if self.get(i).is_some() {
             return;
@@ -262,6 +373,17 @@ impl Countries {
             self.items[i] = Some(country);
             changed = true;
         }
+        let mut save = false;
+        while let Ok((i, c)) = self.exit_rx.try_recv() {
+            if let Some(Some(key)) = self.keys.get(i) {
+                self.exits.insert(key.clone(), (c, now()));
+                save = true;
+            }
+        }
+        if save {
+            self.persist();
+            changed = true;
+        }
         changed
     }
 }
@@ -278,6 +400,46 @@ impl Country {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn exit_matches_profile_after_reorder_and_expires() {
+        let a = json!({"label":"socket","out":{"server":"8.8.8.8","server_port":443}});
+        let b = json!({"label":"socket","out":{"server":"8.8.8.8","server_port":444}});
+        let data = json!({"profiles":[a,b]});
+        let time = now();
+        let mut cached = json!({});
+        cached[profile_key(&a)] = json!({"code":"DE","time":time});
+        let first = Countries::from_cache(&data, &cached, time);
+        assert_eq!(first.get(0).unwrap().code, "DE");
+        assert_eq!(first.get(1).unwrap().code, "US");
+        assert!(first.probe(0).is_none());
+        assert!(first.probe(1).is_some());
+        let reversed = Countries::from_cache(&json!({"profiles":[b,a]}), &first.snapshot(), time);
+        assert_eq!(reversed.get(1).unwrap().code, "DE");
+        assert_eq!(reversed.get(0).unwrap().code, "US");
+        assert_eq!(
+            Countries::from_cache(&data, &cached, time + 7 * DAY)
+                .get(0)
+                .unwrap()
+                .code,
+            "US"
+        );
+    }
+
+    #[test]
+    fn trace_requires_known_location_and_preserves_named_countries() {
+        assert_eq!(
+            trace_country("ip=203.0.113.1\r\nloc=DE\r\n").unwrap().code,
+            "DE"
+        );
+        for invalid in ["", "country=DE", "loc=UNKNOWN", "<html>loc=DE", "loc=XX"] {
+            assert!(trace_country(invalid).is_none());
+        }
+        let data = json!({"profiles":[{"label":"Berlin","out":{"server":"8.8.8.8"}}]});
+        let table = Countries::from_cache(&data, &Value::Null, now());
+        assert_eq!(table.get(0).unwrap().code, "DE");
+        assert!(table.probe(0).is_none());
+    }
+
     #[test]
     fn country_hints_and_fallbacks() {
         assert_eq!(COUNTRIES.len(), 251);
