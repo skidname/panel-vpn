@@ -7,5 +7,8 @@ cd /home/builder
 cp -r /project/{arch,src,assets,installer} .
 chown -R builder:builder arch
 runuser -u builder -- cargo test --locked --manifest-path arch/Cargo.toml
-echo '{"out":{"type":"socks","tag":"tunnel","server":"127.0.0.1","server_port":80},"routes":{"only":false,"selected":[],"custom":[],"zapret":{"enabled":false,"discord":true,"youtube":true,"openai":true,"telegram":true}}}' | runuser -u builder -- arch/target/debug/panel-core check
+runuser -u builder -- cargo build --locked --manifest-path arch/Cargo.toml
+export TEST_CORE=/home/builder/arch/target/debug/panel-core
+runuser -u builder -- python arch/network_test.py local
+python arch/network_test.py tun
 sing-box version >/output/core-version.txt

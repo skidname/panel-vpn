@@ -811,6 +811,52 @@ mod tests {
     // only: no TUN, system DNS, outbound requests or user profiles.
     #[test]
     #[ignore = "requires PANEL_TEST_CORE"]
+    fn split_dns_respects_both_ipv6_paths() {
+        use std::net::UdpSocket;
+        let exe = PathBuf::from(std::env::var_os("PANEL_TEST_CORE").unwrap());
+        for only in [false,true] {
+            for direct_off in [false,true] {
+                let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+                sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let addr = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+                let core = Core::launch(exe.clone(),None,None,Kernel::SingBox,&AtomicBool::new(false),|port,ctrl,key|{
+                    let mut cfg=config(&json!({"type":"direct","tag":"tunnel"}),Mode::Tun,port,ctrl,key);
+                    let mut policy=crate::routes::Rules::default();
+                    policy.add("a.example").unwrap();
+                    policy.only=only;
+                    policy.apply(&mut cfg);
+                    split_guard(&mut cfg,direct_off);
+                    cfg["inbounds"]=json!([{"type":"direct","network":"udp","tag":"in","listen":"127.0.0.1","listen_port":addr.port()}]);
+                    cfg["route"].as_object_mut().unwrap().remove("auto_detect_interface");
+                    cfg["route"]["rules"][0]=json!({"action":"hijack-dns"});
+                    cfg["dns"]["servers"][1]=json!({"type":"hosts","tag":"remote","predefined":{
+                        "a.example":["2001:db8::1","192.0.2.1"],"b.example":["2001:db8::2","192.0.2.2"]}});
+                    cfg["dns"]["servers"][2]=json!({"type":"hosts","tag":"backup","predefined":{"a.example":"192.0.2.3"}});
+                    check_config(&cfg);
+                    Ok(cfg)
+                }).unwrap();
+                for tunnel_off in [false,true] {
+                    if tunnel_off { assert!(core.controller().use_ipv4()); }
+                    for letter in [b'a',b'b'] {
+                        let blocked=if (letter==b'a')==only {tunnel_off} else {direct_off};
+                        for typ in [28,1] {
+                            let mut q=*b"\0\x01\x01\0\0\x01\0\0\0\0\0\0\x01a\x07example\0\0\x01\0\x01";
+                            q[13]=letter;
+                            q[24]=typ;
+                            sock.send_to(&q,addr).unwrap();
+                            let mut buf=[0u8;512];
+                            sock.recv(&mut buf).unwrap();
+                            assert_eq!((buf[3]&15,buf[7]),(0,u8::from(typ==1 || !blocked)),
+                                "only={only} direct_off={direct_off} tunnel_off={tunnel_off} letter={letter} type={typ}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires PANEL_TEST_CORE"]
     fn dns_timeout_retry_and_ipv4_switch() {
         use std::net::UdpSocket;
         let bind = || {
