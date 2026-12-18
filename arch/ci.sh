@@ -1,6 +1,6 @@
 #!/bin/bash
 set -euo pipefail
-pacman -Syu --noconfirm --needed rustup mingw-w64-gcc wine xorg-xwayland hyprland weston dbus mesa xorg-server-xvfb xorg-xauth xdotool imagemagick curl polkit nftables iproute2 sing-box ttf-dejavu python
+pacman -Syu --noconfirm --needed rustup mingw-w64-gcc wine xorg-xwayland hyprland weston dbus mesa seatd xorg-server-xvfb xorg-xauth xdotool imagemagick curl polkit nftables iproute2 sing-box ttf-dejavu python
 sing-box version
 useradd -m builder
 cd /home/builder
@@ -14,7 +14,16 @@ runuser -u builder -- python arch/network_test.py local
 python arch/network_test.py tun
 trap 'cp -f page-*.png /output/ 2>/dev/null || true' EXIT
 runuser -u builder -- xvfb-run -a -s '-screen 0 1366x850x24' bash arch/gui_test.sh
-runuser -u builder -- dbus-run-session -- bash arch/hypr_test.sh
+# Exercise XWayland independently of the compositor's DRM driver.
+runuser -u builder -- dbus-run-session -- bash arch/xwayland_test.sh
+if compgen -G "/dev/dri/card*" >/dev/null; then
+  export SEATD_VTBOUND=0
+  seatd -g builder &
+  sleep 1
+  runuser -u builder -- dbus-run-session -- bash arch/hypr_test.sh
+else
+  echo '::warning::Hyprland requires a DRM device. No virtual GPU is present on this runner.'
+fi
 cp arch/panel-vpn-*.pkg.tar.zst /output/
 cp page-*.png /output/
 trap - EXIT

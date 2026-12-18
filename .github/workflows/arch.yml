@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 18
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - name: Build and verify in an isolated Arch network
@@ -18,10 +18,20 @@ jobs:
           set -eux
           mkdir artifact
           test -c /dev/net/tun || sudo modprobe tun
-          docker run --rm --cap-add NET_ADMIN --device /dev/net/tun \
+          # Only expose virtual display devices on this disposable runner.
+          sudo modprobe vkms || true
+          sudo modprobe vgem || true
+          sudo udevadm settle
+          devices=()
+          for f in /dev/dri/card* /dev/dri/render*; do
+            if [ -c "$f" ] && readlink -f "/sys/class/drm/$(basename "$f")" | grep -Eq 'vkms|vgem'; then
+              devices+=(--device "$f")
+            fi
+          done
+          docker run --rm --cap-add NET_ADMIN --device /dev/net/tun "${devices[@]}" \
             -v "$PWD:/project:ro" -v "$PWD/artifact:/output" \
             archlinux:base-devel bash /project/arch/ci.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: panel-arch-x86_64

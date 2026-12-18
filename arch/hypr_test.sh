@@ -7,20 +7,18 @@ export LIBGL_ALWAYS_SOFTWARE=1
 export WLR_RENDERER_ALLOW_SOFTWARE=1
 export XDG_SESSION_TYPE=wayland
 export XDG_CURRENT_DESKTOP=Hyprland
-weston --backend=headless --socket=wayland-parent --idle-time=0 --width=1440 --height=900 > weston.log 2>&1 &
-parent=$!
-for _ in {1..100}; do test -S "$XDG_RUNTIME_DIR/wayland-parent" && break; sleep .1; done
-export WAYLAND_DISPLAY=wayland-parent
+export LIBSEAT_BACKEND=seatd
+export MESA_LOADER_DRIVER_OVERRIDE=kms_swrast
 touch "$HOME/check.lua"
 Hyprland --config "$HOME/check.lua" >hyprland.log 2>&1 &
 hypr=$!
-trap 'tail -30 hyprland.log; kill "$hypr" "$parent" 2>/dev/null || true' EXIT
+trap 'tail -25 "$XDG_RUNTIME_DIR"/hypr/*/hyprland.log; kill "$hypr" 2>/dev/null || true' EXIT
 for _ in {1..150}; do
   if hyprctl -i 0 monitors -j 2>/dev/null | grep -q '"width"'; then break; fi
   sleep .1
 done
 hyprctl -i 0 monitors
-hyprctl -i 0 dispatch exec panel-vpn
+hyprctl -i 0 dispatch exec panel-vpn || hyprctl -i 0 dispatch "hl.dsp.exec_cmd(\"panel-vpn\")"
 for _ in {1..160}; do
   if hyprctl -i 0 clients -j | python -c '
 import json, sys
@@ -30,7 +28,7 @@ for c in json.load(sys.stdin):
         sys.exit(0)
 sys.exit(1)'; then
     sleep 1
-    hyprctl -i 0 dispatch killactive
+    hyprctl -i 0 dispatch killactive || true
     exit 0
   fi
   sleep .2
