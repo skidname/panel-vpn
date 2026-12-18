@@ -1,14 +1,31 @@
 //! A bounded, process-local connection journal. Never retain raw core log lines.
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     io::{BufRead, BufReader, Read},
     net::IpAddr,
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 
 const CAPACITY: usize = 500;
 const MAX_LINE: u64 = 8192;
+const DNS_WINDOW: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Debug)]
+struct DnsFault {
+    session: u64,
+    question: &'static str,
+    at: Instant,
+}
+
+fn question_type(text: &str) -> Option<&'static str> {
+    [
+        "A", "AAAA", "HTTPS", "SVCB", "PTR", "TXT", "SRV", "MX", "CNAME", "NS", "SOA",
+    ]
+    .into_iter()
+    .find(|&q| q == text.trim_end_matches(':'))
+}
 
 #[derive(Clone, Debug)]
 pub struct Entry {
@@ -21,7 +38,15 @@ pub struct Entry {
     pub status: &'static str,
     pub detail: &'static str,
     pub error: bool,
+    pub repeats: usize,
+    dns: Option<DnsFault>,
     connection: Option<(u64, u32)>,
+}
+
+impl Entry {
+    pub fn question(&self) -> &'static str {
+        self.dns.as_ref().map_or("", |d| d.question)
+    }
 }
 
 #[derive(Default)]
@@ -228,13 +253,61 @@ impl History {
             network,
             status: "Запрос",
             error: false,
+            repeats: 1,
+            dns: None,
             detail: "Ядро получило запрос на соединение. Загрузку страницы проверяет браузер.",
         });
         self.rows.front_mut().unwrap()
     }
     fn find(&mut self, key: Option<(u64, u32)>) -> Option<&mut Entry> {
         let key = key?;
-        self.rows.iter_mut().find(|row| row.connection == Some(key))
+        self.rows
+            .iter_mut()
+            .find(|row| row.connection == Some(key) && row.dns.is_none())
+    }
+
+    // Several questions can be multiplexed over one UDP connection. A later
+    // answer for another name or address family must not clear a timeout.
+    fn answered(&mut self, key: (u64, u32), question: &str, name: &str) {
+        let Some(row) = self.rows.iter_mut().find(|row| {
+            row.connection == Some(key)
+                && row.question() == question
+                && row.host.eq_ignore_ascii_case(name)
+        }) else {
+            return;
+        };
+        if row.error
+            && row
+                .dns
+                .as_ref()
+                .is_some_and(|d| d.at.elapsed() < Duration::from_secs(5))
+        {
+            row.status = "Адрес получен";
+            row.detail="После ошибки DNS получен ответ на повторный запрос. Доступность сайта проверяет приложение.";
+            row.error = false;
+            self.revision += 1;
+        }
+    }
+
+    // Group for display only. Keep the individual attempts so a successful
+    // retry can only update its own connection, even during a burst.
+    fn display_rows(&self) -> Vec<Entry> {
+        let mut result: Vec<Entry> = Vec::with_capacity(self.rows.len());
+        let mut groups = HashMap::<_, (Instant, usize)>::new();
+        for row in &self.rows {
+            if let Some(d) = &row.dns {
+                let key = (d.session, row.host.as_str(), d.question, row.status);
+                if let Some(&(last, index)) = groups.get(&key) {
+                    if last.saturating_duration_since(d.at) < DNS_WINDOW {
+                        result[index].repeats += 1;
+                        continue;
+                    }
+                }
+                groups.insert(key, (d.at, result.len()));
+            }
+            result.push(row.clone());
+        }
+        result
     }
 }
 
@@ -245,7 +318,7 @@ impl Journal {
             return None;
         }
         *revision = log.revision;
-        Some(log.rows.iter().cloned().collect())
+        Some(log.display_rows())
     }
     pub fn clear(&self) {
         let mut log = self.0.lock().unwrap();
@@ -258,6 +331,13 @@ impl Journal {
         row.error = true;
         row.status = "Ошибка Panel";
         row.detail = message;
+    }
+    pub fn ipv4_fallback(&self) {
+        let mut log = self.0.lock().unwrap();
+        let row = log.add(None, "Panel".into(), None, "TUN");
+        row.family = "IPv4";
+        row.status = "Переход на IPv4";
+        row.detail="Две проверки IPv6 не прошли. До переподключения Panel использует IPv4 для трафика VPN.";
     }
     pub fn read(&self, serial: u64, input: impl Read) {
         let mut reader = BufReader::new(input);
@@ -284,6 +364,8 @@ impl Journal {
             "connection to ",
             "sniffed",
             "download finished",
+            "dns: exchanged ",
+            "dns: cached ",
             "ERROR",
             "FATAL",
             "WARN",
@@ -311,7 +393,22 @@ impl Journal {
                 (None, rest)
             };
         if !error && !level.starts_with("WARN") {
-            if msg.starts_with("inbound/") || msg.starts_with("outbound/") {
+            if let Some(answer) = msg
+                .strip_prefix("dns: exchanged ")
+                .or_else(|| msg.strip_prefix("dns: cached "))
+            {
+                let mut words = answer.split_whitespace();
+                if let (Some(key), Some(kind), Some(name)) =
+                    (key, words.next().and_then(question_type), words.next())
+                {
+                    if matches!(kind, "A" | "AAAA") && name.ends_with('.') {
+                        self.0
+                            .lock()
+                            .unwrap()
+                            .answered(key, kind, name.trim_end_matches('.'));
+                    }
+                }
+            } else if msg.starts_with("inbound/") || msg.starts_with("outbound/") {
                 let Some((_, dest)) = msg.split_once("connection to ") else {
                     return;
                 };
@@ -360,13 +457,31 @@ impl Journal {
         }
         let (status, detail) = cause(msg);
         let mut log = self.0.lock().unwrap();
-        let row = if let Some(row) = log.find(key) {
+        let dns = msg.strip_prefix("dns: exchange failed for ").and_then(|s| {
+            let mut fields = s.split_whitespace();
+            let name = host(fields.next()?)?;
+            let kind = if fields.next() == Some("IN") {
+                fields.next().and_then(question_type)
+            } else {
+                None
+            };
+            Some((name, kind.unwrap_or("")))
+        });
+        let row = if let Some((name, question)) = dns {
+            let row = log.add(key, name, None, "DNS");
+            row.family = match question {
+                "A" => "IPv4",
+                "AAAA" => "IPv6",
+                _ => "",
+            };
+            row.dns = Some(DnsFault {
+                session: serial,
+                question,
+                at: Instant::now(),
+            });
             row
-        } else if let Some(name) = msg
-            .split_once("exchange failed for ")
-            .and_then(|(_, s)| host(s.split_whitespace().next()?))
-        {
-            log.add(key, name, None, "DNS")
+        } else if let Some(row) = log.find(key) {
+            row
         } else if let Some((name, port)) = msg
             .split_once("connection to ")
             .and_then(|(_, s)| destination(s))
@@ -456,6 +571,40 @@ mod tests {
         assert_eq!(rows[1].family, "IPv6");
         assert_eq!(cause("net::ERR_CONNECTION_CLOSED").0, "Обрыв соединения");
         assert!(!format!("{rows:?}").contains("secret"));
+    }
+
+    #[test]
+    fn dns_bursts_and_retries_track_the_right_question() {
+        let log = Journal::default();
+        let failure = |session, id, domain: &str, kind: &str| {
+            log.line(session,&format!(
+            "ERROR[0001] [{id} 1s] dns: exchange failed for {domain}. IN {kind}: context deadline exceeded"))
+        };
+        for id in 1..=12 {
+            failure(1, id, "dns.msftncsi.com", "A");
+        }
+        failure(1, 12, "dns.msftncsi.com", "AAAA");
+        failure(1, 12, "dns.google", "A");
+        failure(2, 12, "dns.msftncsi.com", "A");
+        let rows = log.snapshot(&mut 0).unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[3].repeats, 12);
+        assert_eq!(rows[2].family, "IPv6");
+        log.line(
+            1,
+            "INFO[0001] [12 2s] dns: exchanged A dns.msftncsi.com. 30 IN A 192.0.2.1",
+        );
+        let rows = log.snapshot(&mut 0).unwrap();
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[4].repeats, 11);
+        assert_eq!(rows[3].status, "Адрес получен");
+        assert!(!rows[3].error);
+        assert!(rows[..3].iter().all(|r| r.error));
+        log.clear();
+        failure(1, 8, "example.org", "A");
+        log.0.lock().unwrap().rows[0].dns.as_mut().unwrap().at -= DNS_WINDOW;
+        failure(1, 9, "example.org", "A");
+        assert_eq!(log.snapshot(&mut 0).unwrap().len(), 2);
     }
 
     #[test]

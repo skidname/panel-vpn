@@ -229,28 +229,65 @@ pub fn config(out: &Value, mode: Mode, port: u16, ctrl: u16, token: &str) -> Val
             {"port":53,"action":"hijack-dns"},
             {"port":[80,443,8080,8443],"action":"sniff","sniffer":["tls","http","quic"],"timeout":"100ms"}
         ]);
-        v["dns"]["servers"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"type":"https","tag":"remote","server":"1.1.1.1","detour":"tunnel"}));
+        // Both DoH connections use numeric endpoints and the profile outbound.
+        // Never bootstrap a fallback through Windows DNS while TUN owns port 53.
+        v["dns"]["servers"].as_array_mut().unwrap().extend([
+            json!({"type":"https","tag":"remote","server":"1.1.1.1","detour":"tunnel"}),
+            json!({"type":"https","tag":"backup","server":"1.0.0.1","detour":"tunnel",
+                   "tls":{"server_name":"cloudflare-dns.com"}}),
+        ]);
         v["dns"]["final"] = json!("remote");
         // Some VLESS exits accept the IPv6 connection but close it before TLS.
         // Let clients use the live A records for ChatGPT over the same tunnel.
         // No fixed service IPs, system DNS changes or direct routing exceptions.
-        v["dns"]["rules"] = json!([{
-            "domain_suffix":["chatgpt.com","openai.com","oaistatic.com","oaiusercontent.com"],
-            "query_type":["AAAA"],"action":"predefined","rcode":"NOERROR"
-        }]);
+        // Return valid negative and empty answers as-is. Query the second
+        // endpoint only if the first timed out, failed or returned an error.
+        v["dns"]["rules"] = json!([
+            {"domain_suffix":["chatgpt.com","openai.com","oaistatic.com","oaiusercontent.com"],
+             "query_type":["AAAA"],"action":"predefined","rcode":"NOERROR"},
+            {"action":"evaluate","server":"remote","timeout":"1500ms"},
+            {"match_response":true,"response_rcode":"NOERROR","action":"respond"},
+            {"match_response":true,"response_rcode":"NXDOMAIN","action":"respond"},
+            {"action":"route","server":"backup","timeout":"2500ms"}
+        ]);
         v["dns"]["optimistic"] = json!({"enabled":true,"timeout":"1m"});
         v["dns"]["timeout"] = json!("5s");
     }
     v
+}
+
+// Only install the switch in full TUN. Applying it to split routing could
+// break direct IPv6 connections on a working local network.
+fn full_tun_guard(cfg: &mut Value) {
+    cfg["experimental"]["clash_api"]["default_mode"] = json!("Rule");
+    // Keep interception of DNS (including the TUN IPv6 DNS address) first.
+    // Reject cached IPv6 destinations promptly so apps can retry over IPv4.
+    cfg["route"]["rules"].as_array_mut().unwrap().insert(
+        1,
+        json!({
+            "clash_mode":"IPv4","inbound":"in","ip_version":6,"action":"reject","no_drop":true
+        }),
+    );
+    cfg["dns"]["rules"].as_array_mut().unwrap().insert(
+        0,
+        json!({
+            "clash_mode":"IPv4","query_type":["AAAA"],"action":"predefined","rcode":"NOERROR"
+        }),
+    );
 }
 pub enum Sample {
     Traffic(u64, u64, u64),
     Latency(u64, Option<u64>),
 }
 fn request(port: u16, token: &str, path: &str) -> Option<BufReader<TcpStream>> {
+    controller_request(port, token, path, None)
+}
+fn controller_request(
+    port: u16,
+    token: &str,
+    path: &str,
+    patch: Option<&str>,
+) -> Option<BufReader<TcpStream>> {
     let mut sock = TcpStream::connect_timeout(
         &SocketAddr::from(([127, 0, 0, 1], port)),
         Duration::from_millis(if path == "/version" { 20 } else { 300 }),
@@ -258,11 +295,22 @@ fn request(port: u16, token: &str, path: &str) -> Option<BufReader<TcpStream>> {
     .ok()?;
     sock.set_read_timeout(Some(Duration::from_secs(8))).ok()?;
     sock.set_write_timeout(Some(Duration::from_secs(1))).ok()?;
-    write!(sock,"GET {path} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n").ok()?;
+    let (method, content, expected) = match patch {
+        Some(body) => (
+            "PATCH",
+            format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+            "204",
+        ),
+        None => ("GET", "\r\n".to_owned(), "200"),
+    };
+    write!(sock,"{method} {path} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n{content}").ok()?;
     let mut reader = BufReader::new(sock);
     let mut line = String::new();
     reader.by_ref().take(1024).read_line(&mut line).ok()?;
-    if !line.contains(" 200 ") {
+    if line.split_whitespace().nth(1) != Some(expected) {
         return None;
     }
     for _ in 0..64 {
@@ -311,6 +359,39 @@ pub(crate) struct Controller {
 }
 
 impl Controller {
+    fn use_ipv4(&self) -> bool {
+        if controller_request(
+            self.port,
+            &self.token,
+            "/configs",
+            Some(r#"{"mode":"IPv4"}"#),
+        )
+        .is_none()
+        {
+            return false;
+        }
+        request(self.port, &self.token, "/configs")
+            .and_then(|rd| serde_json::from_reader::<_, Value>(rd.take(16384)).ok())
+            .is_some_and(|cfg| cfg["mode"] == "IPv4")
+    }
+
+    // Numeric HTTPS targets force the tested address family through the
+    // selected outbound. A bare TCP connect to a proxy isn't sufficient.
+    fn check_families(&self, journal: Journal) {
+        let reachable = |address: &str| {
+            let url = format!("https://{address}/");
+            let encoded: String = url::form_urlencoded::byte_serialize(url.as_bytes()).collect();
+            self.check("tunnel", &encoded).is_some()
+        };
+        let ipv6_ok = thread::scope(|scope| {
+            let google = scope.spawn(|| reachable("[2001:4860:4860::8888]"));
+            let cloudflare = reachable("[2606:4700:4700::1111]");
+            google.join().unwrap_or(true) || cloudflare
+        });
+        if !ipv6_ok && (reachable("1.1.1.1") || reachable("8.8.8.8")) && self.use_ipv4() {
+            journal.ipv4_fallback();
+        }
+    }
     fn check(&self, tag: &str, url: &str) -> Option<u64> {
         let path = format!("/proxies/{tag}/delay?timeout=5000&url={url}");
         let rd = request(self.port, &self.token, &path)?;
@@ -463,10 +544,14 @@ impl Core {
         if mode == Mode::Tun && !admin() {
             return Err("Для TUN откройте приложение от имени администратора");
         }
-        let mut core = Self::launch(exe, Some((journal, serial)), |port, ctrl, key| {
+        let full_tun = mode == Mode::Tun && routes.selected.is_empty();
+        let mut core = Self::launch(exe, Some((journal.clone(), serial)), |port, ctrl, key| {
             let mut cfg = config(&profile["out"], mode, port, ctrl, key);
             prepare_endpoint(&mut cfg)?;
             routes.apply(&mut cfg);
+            if full_tun {
+                full_tun_guard(&mut cfg);
+            }
             if mode == Mode::Tun && locate.is_some() {
                 add_trace_route(&mut cfg, port, "tunnel");
             }
@@ -479,6 +564,10 @@ impl Core {
         let tx2 = tx.clone();
         let stats = core.controller();
         thread::spawn(move || traffic(stats.port, stats.token, serial, tx2));
+        if full_tun {
+            let controller = core.controller();
+            thread::spawn(move || controller.check_families(journal));
+        }
         if let Some(hwnd) = latency_window {
             let controller = core.controller();
             let port = core.port;
@@ -693,6 +782,134 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires PANEL_TEST_CORE"]
+    fn full_tun_configuration_passes_core_check() {
+        let out = json!({"type":"socks","tag":"tunnel","server":"127.0.0.1","server_port":1080});
+        let mut cfg = config(&out, Mode::Tun, 19900, 19901, "test");
+        full_tun_guard(&mut cfg);
+        add_trace_route(&mut cfg, 19902, "tunnel");
+        let rules = &cfg["route"]["rules"];
+        assert_eq!(rules[2]["action"], "hijack-dns");
+        assert_eq!(rules[3]["clash_mode"], "IPv4");
+        assert_eq!(rules[3]["ip_version"], 6);
+        assert_eq!(rules[3]["inbound"], "in");
+        let mut child = Command::new(std::env::var_os("PANEL_TEST_CORE").unwrap())
+            .args(["check", "-c", "stdin"])
+            .creation_flags(0x08000000)
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(cfg.to_string().as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    // Real sing-box rule matching with two simulated resolvers. Bind loopback
+    // only: no TUN, system DNS, outbound requests or user profiles.
+    #[test]
+    #[ignore = "requires PANEL_TEST_CORE"]
+    fn dns_timeout_retry_and_ipv4_switch() {
+        use std::net::UdpSocket;
+        let bind = || {
+            let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+            s
+        };
+        let (primary, backup, client) = (bind(), bind(), bind());
+        let addr = bind().local_addr().unwrap();
+        let log = Journal::default();
+        let exe = PathBuf::from(std::env::var_os("PANEL_TEST_CORE").unwrap());
+        let core=Core::launch(exe,Some((log.clone(),1)),|port,ctrl,key|{
+            let mut cfg=config(&json!({"type":"direct","tag":"tunnel"}),Mode::Tun,port,ctrl,key);
+            full_tun_guard(&mut cfg);
+            cfg["inbounds"]=json!([{"type":"direct","network":"udp","tag":"in","listen":"127.0.0.1","listen_port":addr.port()}]);
+            cfg["route"].as_object_mut().unwrap().remove("auto_detect_interface");
+            cfg["route"]["rules"][0]=json!({"action":"hijack-dns"});
+            for (index,s) in [&primary,&backup].iter().enumerate(){
+                let server=&mut cfg["dns"]["servers"][index+1];
+                *server=json!({"type":"udp","tag":server["tag"],"server":"127.0.0.1","server_port":s.local_addr().unwrap().port()});
+            }
+            Ok(cfg)
+        }).unwrap();
+        let send = |name: u8, typ: u8| {
+            let mut q = *b"\0\x01\x01\0\0\x01\0\0\0\0\0\0\x01a\x07example\0\0\x01\0\x01";
+            q[1] = name;
+            q[13] = name;
+            q[24] = typ;
+            client.send_to(&q, addr).unwrap();
+        };
+        // None simulates a black hole. An actual NXDOMAIN or NODATA is final.
+        let reply = |socket: &UdpSocket, letter: u8, rcode: Option<u8>| {
+            let mut q = [0u8; 512];
+            let (len, peer) = socket.recv_from(&mut q).unwrap();
+            assert!(len >= 27);
+            assert_eq!(q[13], letter);
+            let Some(code) = rcode else {
+                return;
+            };
+            let mut answer = q[..27].to_vec();
+            answer[2..4].copy_from_slice(&[0x81, 0x80 | code]);
+            answer[6..12].fill(0);
+            if code == 0 && q[24] == 1 {
+                answer[7] = 1;
+                answer.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1]);
+            }
+            socket.send_to(&answer, peer).unwrap();
+        };
+        let receive = |letter: u8, code: u8, answers: u8| {
+            let mut buf = [0u8; 512];
+            let (len, _) = client.recv_from(&mut buf).unwrap();
+            assert!(len >= 27);
+            assert_eq!((buf[1], buf[3] & 15, buf[7]), (letter, code, answers));
+        };
+        send(b'a', 1);
+        reply(&primary, b'a', Some(0));
+        receive(b'a', 0, 1);
+        send(b'b', 1);
+        reply(&primary, b'b', Some(3));
+        receive(b'b', 3, 0);
+        send(b'c', 28);
+        reply(&primary, b'c', Some(0));
+        receive(b'c', 0, 0);
+        send(b'd', 1);
+        reply(&primary, b'd', Some(2));
+        reply(&backup, b'd', Some(0));
+        receive(b'd', 0, 1);
+        send(b'e', 1);
+        reply(&primary, b'e', None);
+        reply(&backup, b'e', Some(0));
+        receive(b'e', 0, 1);
+        assert!(core.controller().use_ipv4());
+        send(b'f', 28);
+        receive(b'f', 0, 0);
+        send(b'f', 1);
+        reply(&primary, b'f', Some(0));
+        receive(b'f', 0, 1);
+        let mut rev = 0;
+        for _ in 0..50 {
+            if let Some(rows) = log.snapshot(&mut rev) {
+                if rows
+                    .iter()
+                    .any(|r| r.host == "e.example" && !r.error && r.status == "Адрес получен")
+                {
+                    return;
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!(
+            "missing successful fallback in journal: {:?}",
+            log.snapshot(&mut 0)
+        );
+    }
+
+    #[test]
     fn chatgpt_dns_fallback_is_scoped_to_aaaa_in_tun() {
         let out = json!({"type":"socks","tag":"tunnel","server":"192.0.2.1","server_port":1080});
         for mode in [Mode::Proxy, Mode::Local, Mode::Tun] {
@@ -703,7 +920,10 @@ mod tests {
                 continue;
             }
             let rules = cfg["dns"]["rules"].as_array().unwrap();
-            assert_eq!(rules.len(), 1);
+            assert_eq!(
+                rules.iter().filter(|r| r["action"] == "predefined").count(),
+                1
+            );
             let rule = &rules[0];
             assert_eq!(rule["query_type"], json!(["AAAA"]));
             assert_eq!(
@@ -717,7 +937,16 @@ mod tests {
             );
             assert_eq!(rule["rcode"], "NOERROR");
             assert!(rule.get("answer").is_none());
-            assert_eq!(cfg["dns"]["servers"][1]["detour"], "tunnel");
+            for server in &cfg["dns"]["servers"].as_array().unwrap()[1..] {
+                assert_eq!(server["type"], "https");
+                assert_eq!(server["detour"], "tunnel");
+                assert!(server["server"].as_str().unwrap().parse::<IpAddr>().is_ok());
+                assert_ne!(server["tls"]["insecure"], true);
+            }
+            assert_ne!(
+                cfg["dns"]["servers"][1]["server"],
+                cfg["dns"]["servers"][2]["server"]
+            );
         }
     }
 

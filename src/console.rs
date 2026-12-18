@@ -135,6 +135,7 @@ impl View {
             || row.host.to_lowercase().contains(&self.query)
             || row.status.to_lowercase().contains(&self.query)
             || row.network.to_lowercase().contains(&self.query)
+            || row.question().eq_ignore_ascii_case(&self.query)
             || row.family.to_lowercase().contains(&self.query)
             || row.port.is_some_and(|p| p.to_string() == self.query)
     }
@@ -377,7 +378,21 @@ impl View {
             } else {
                 c.muted
             };
-            c.text(row.status, cell(4, y, ROW), 13., row.error, ink, 0);
+            let mut status = cell(4, y, ROW);
+            if row.repeats > 1 {
+                let count = format!("×{}", row.repeats);
+                let width = c.width(&count, 12., true).ceil() + 4.;
+                c.text(
+                    &count,
+                    Rect(status.0 + status.2 - width, y, width, ROW),
+                    12.,
+                    true,
+                    c.muted,
+                    2,
+                );
+                status.2 -= width + 6.;
+            }
+            c.text(row.status, status, 13., row.error, ink, 0);
             if focus == Some(&i) {
                 let x = RIGHT - 20.;
                 let mid = y + ROW / 2.;
@@ -413,6 +428,9 @@ impl View {
         let (title, detail) = if let Some(&i) = focus {
             let row = &self.rows[i];
             let mut meta = row.network.to_string();
+            if !row.question().is_empty() {
+                meta.push_str(&format!(" {}", row.question()));
+            }
             if !row.family.is_empty() {
                 meta.push_str(&format!("  ·  {}", row.family));
             }

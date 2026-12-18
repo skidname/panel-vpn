@@ -1,5 +1,5 @@
 #ifndef Version
-  #define Version "1.6.0"
+  #define Version "1.6.1"
 #endif
 #ifndef Payload
   #define Payload "..\dist\payload"
