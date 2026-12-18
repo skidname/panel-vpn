@@ -46,7 +46,7 @@ impl App {
         });
     }
     pub(super) fn zap_action(&mut self, act: Act) {
-        if self.page != ZAPRET {
+        if cfg!(feature = "arch-desktop") || self.page != ZAPRET {
             return;
         }
         self.notice.clear();
@@ -153,6 +153,40 @@ impl App {
         let width = w - 2. * pad;
         let edge = w - pad;
         let top = self.responsive(83., 80.);
+        if cfg!(feature = "arch-desktop") {
+            c.text(
+                "Запрет",
+                Rect(pad, top, width, 38.),
+                self.responsive(22., 28.),
+                true,
+                c.ink,
+                0,
+            );
+            c.center(
+                "WinDivert работает только в Windows.",
+                Rect(pad, h / 2. - 44., width, 28.),
+                15.,
+                true,
+                c.ink,
+            );
+            c.center(
+                "Для разделения трафика откройте «Маршруты».",
+                Rect(pad, h / 2. - 15., width, 24.),
+                13.,
+                false,
+                c.muted,
+            );
+            self.button(
+                c,
+                Rect(w / 2. - 73., h / 2. + 28., 146., 36.),
+                Act::Routes,
+                "Маршруты",
+                true,
+                false,
+                13.,
+            );
+            return;
+        }
         let draft = self.zap_draft;
         let on = self.core.as_ref().is_some_and(Core::zap_running);
         let dirty = draft != self.rules.zap;

@@ -95,15 +95,31 @@ impl App {
             (
                 Act::AlwaysAdmin,
                 Icon::Admin,
-                "Запускать от имени администратора",
-                "Windows запросит права при запуске Panel",
+                (if cfg!(feature = "arch-desktop") {
+                    "Запрашивать права для TUN"
+                } else {
+                    "Запускать от имени администратора"
+                }),
+                (if cfg!(feature = "arch-desktop") {
+                    "Права через polkit нужны только для туннеля"
+                } else {
+                    "Windows запросит права при запуске Panel"
+                }),
                 self.always_admin,
             ),
             (
                 Act::AutoUpdates,
                 Icon::Updates,
-                "Проверять обновления",
-                "При запуске и затем каждые 12 часов",
+                (if cfg!(feature = "arch-desktop") {
+                    "Обновления Arch Linux"
+                } else {
+                    "Проверять обновления"
+                }),
+                (if cfg!(feature = "arch-desktop") {
+                    "Устанавливайте новые пакеты через pacman"
+                } else {
+                    "При запуске и затем каждые 12 часов"
+                }),
                 self.updates.automatic,
             ),
             (
@@ -244,7 +260,11 @@ impl App {
         let y = top + row * 6.;
         let end = h - 48.;
         c.rounded(Rect(x, y, width, 1.), 0., c.line);
-        let title = format!("Panel {}", updates::VERSION);
+        let title = if cfg!(feature = "arch-desktop") {
+            "Panel 1.7.2 β".to_owned()
+        } else {
+            format!("Panel {}", updates::VERSION)
+        };
         chrome::icon(c, Icon::Version, x + 9., y + 28., icon_color);
         c.text(
             &title,
@@ -269,7 +289,11 @@ impl App {
                 c,
                 Rect(right - 118., y + 11., 118., 34.),
                 Act::CheckUpdates,
-                "Проверить",
+                (if cfg!(feature = "arch-desktop") {
+                    "Релизы"
+                } else {
+                    "Проверить"
+                }),
                 true,
                 false,
                 13.,
@@ -288,7 +312,12 @@ impl App {
         } else if self.updates.checked {
             "Установлена последняя версия".into()
         } else {
-            "Проверка обновлений на GitHub".into()
+            (if cfg!(feature = "arch-desktop") {
+                "Предварительная версия для Arch Linux"
+            } else {
+                "Проверка обновлений на GitHub"
+            })
+            .into()
         };
         c.text(
             &status,

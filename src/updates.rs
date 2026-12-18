@@ -119,7 +119,8 @@ pub struct Updates {
 impl Updates {
     pub fn new(prefs: &Value) -> Self {
         Self {
-            automatic: prefs["auto_updates"].as_bool().unwrap_or(true),
+            automatic: !cfg!(feature = "arch-desktop")
+                && prefs["auto_updates"].as_bool().unwrap_or(true),
             dismissed: prefs["dismissed_version"]
                 .as_str()
                 .unwrap_or_default()
@@ -178,6 +179,7 @@ impl Updates {
         let url = match (&self.available, download) {
             (Some(r), true) => download_url(&r.version),
             (Some(r), false) => format!("{RELEASES}/tag/v{}", r.version),
+            (None, false) if cfg!(feature = "arch-desktop") => RELEASES.to_string(),
             (None, false) => format!("{RELEASES}/latest"),
             (None, true) => return Err(NO_INSTALLER),
         };

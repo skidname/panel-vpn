@@ -87,6 +87,9 @@ fn image_path(pid: u32) -> R<String> {
 
 #[cfg(windows)]
 fn local_exe(s: &str) -> bool {
+    if cfg!(feature = "arch-desktop") {
+        return s.starts_with('/') && s.len() <= 4096 && !s.chars().any(char::is_control);
+    }
     let path = Path::new(s);
     path.is_absolute()
         && s.as_bytes().get(1) == Some(&b':')
@@ -115,29 +118,48 @@ fn domain(s: &str) -> Option<String> {
 
 #[cfg(windows)]
 fn custom_key(raw: &str) -> R<String> {
-    let s = raw.trim().trim_matches('"').trim();
-    if s.is_empty() {
-        return Err("Введите PID, путь к EXE или домен");
-    }
-    if s.bytes().all(|c| c.is_ascii_digit()) {
-        let path = image_path(s.parse().map_err(|_| "Проверьте номер PID")?)?;
-        if !local_exe(&path) {
-            return Err("У этого процесса нет локального EXE");
+    #[cfg(feature = "arch-desktop")]
+    {
+        let s = raw.trim().trim_matches('"');
+        if let Ok(pid) = s.parse::<u32>() {
+            return crate::engine::pid_path(pid);
         }
-        return Ok(path);
-    }
-    if local_exe(s) {
-        let path = Path::new(s);
-        if !path.is_file() {
-            return Err("Файл не найден. Проверьте путь к EXE");
+        let linux = s
+            .strip_prefix("Z:")
+            .or_else(|| s.strip_prefix("z:"))
+            .map(|p| p.replace('\\', "/"))
+            .unwrap_or_else(|| s.into());
+        if local_exe(&linux) {
+            return Ok(linux);
         }
-        let full = std::path::absolute(path).map_err(|_| "Проверьте путь к EXE")?;
-        return Ok(full.to_string_lossy().replace('/', r"\"));
+        return domain(s).ok_or("Укажите PID, путь Linux или домен");
     }
-    if s.to_ascii_lowercase().ends_with(".exe") {
-        return Err("Укажите полный путь к EXE");
+    #[cfg(not(feature = "arch-desktop"))]
+    {
+        let s = raw.trim().trim_matches('"').trim();
+        if s.is_empty() {
+            return Err("Введите PID, путь к EXE или домен");
+        }
+        if s.bytes().all(|c| c.is_ascii_digit()) {
+            let path = image_path(s.parse().map_err(|_| "Проверьте номер PID")?)?;
+            if !local_exe(&path) {
+                return Err("У этого процесса нет локального EXE");
+            }
+            return Ok(path);
+        }
+        if local_exe(s) {
+            let path = Path::new(s);
+            if !path.is_file() {
+                return Err("Файл не найден. Проверьте путь к EXE");
+            }
+            let full = std::path::absolute(path).map_err(|_| "Проверьте путь к EXE")?;
+            return Ok(full.to_string_lossy().replace('/', r"\"));
+        }
+        if s.to_ascii_lowercase().ends_with(".exe") {
+            return Err("Укажите полный путь к EXE");
+        }
+        domain(s).ok_or("Нужен PID, полный путь к EXE или домен без https://")
     }
-    domain(s).ok_or("Нужен PID, полный путь к EXE или домен без https://")
 }
 
 fn quote(s: &str) -> String {

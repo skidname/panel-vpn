@@ -106,6 +106,9 @@ pub fn configuration_for_test() -> Value {
 
 pub fn run(action: &str, v: &Value) -> R<Value> {
     let tun = matches!(action, "tun" | "check");
+    if action == "tun" && std::path::Path::new("/sys/class/net/panel0").exists() {
+        return Err("Интерфейс panel0 уже используется");
+    }
     let socket = listen()?;
     let ctrl = Controller {
         port: socket.local_addr().map_err(|_| START)?.port(),

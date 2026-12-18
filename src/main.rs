@@ -4,7 +4,7 @@ mod console;
 mod country;
 mod diagnostics;
 mod earth;
-#[cfg_attr(feature="arch-desktop", path="arch_engine.rs")]
+#[cfg_attr(feature = "arch-desktop", path = "arch_engine.rs")]
 mod engine;
 mod journal;
 mod paint;
@@ -490,7 +490,11 @@ unsafe extern "system" fn edit_proc(
                     null_mut(),
                     SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT,
                     if flags & EDIT_ROUTE_INPUT != 0 {
-                        w!("PID, путь к EXE или домен")
+                        if cfg!(feature = "arch-desktop") {
+                            w!("PID, путь Linux или домен")
+                        } else {
+                            w!("PID, путь к EXE или домен")
+                        }
                     } else if flags & EDIT_ROUTES != 0 {
                         w!("Поиск")
                     } else {
@@ -560,7 +564,11 @@ unsafe fn browse_route(hwnd: HWND) {
     let mut dialog = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: hwnd,
-        lpstrFilter: w!("Программы (*.exe)\0*.exe\0"),
+        lpstrFilter: if cfg!(feature = "arch-desktop") {
+            w!("Программы Linux\0*\0")
+        } else {
+            w!("Программы (*.exe)\0*.exe\0")
+        },
         lpstrTitle: w!("Выберите программу"),
         lpstrFile: path.as_mut_ptr(),
         nMaxFile: path.len() as u32,

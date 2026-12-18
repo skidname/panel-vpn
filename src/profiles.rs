@@ -165,9 +165,11 @@ impl Drop for Http {
         }
     }
 }
-#[cfg(feature="arch-desktop")]
-pub(crate) fn get_https(u:&Url,limit:usize)->R<String>{crate::engine::fetch(u.as_str(),limit)}
-#[cfg(not(feature="arch-desktop"))]
+#[cfg(feature = "arch-desktop")]
+pub(crate) fn get_https(u: &Url, limit: usize) -> R<String> {
+    crate::engine::fetch(u.as_str(), limit)
+}
+#[cfg(not(feature = "arch-desktop"))]
 pub(crate) fn get_https(u: &Url, limit: usize) -> R<String> {
     https(u, limit, None)
 }

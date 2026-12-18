@@ -20,8 +20,8 @@ const PICKER_HEIGHT: f32 = SEARCH_HEIGHT + PICKER_ROW * PICKER_ROWS as f32 + 8.;
 const PICKER_WIDTH: f32 = 268.;
 const MENU_WIDTH: f32 = 280.;
 const MODE_ROW: f32 = 40.;
-const MODE_HEIGHT: f32 = 8. + MODE_ROW * 3. + 44.;
-const SMALL_MODE_HEIGHT: f32 = 140.;
+const MODE_HEIGHT: f32 = 8. + MODE_ROW * MODES.len() as f32 + 44.;
+const SMALL_MODE_HEIGHT: f32 = 41. + 33. * MODES.len() as f32;
 const GAP: f32 = 16.;
 const CONTROL_WIDTH: f32 = 232.;
 
@@ -93,7 +93,8 @@ impl Layout {
         )
     }
 }
-const MODES: [(Mode, &str); 3] = [
+const MODES: [(Mode, &str); if cfg!(feature = "arch-desktop") { 2 } else { 3 }] = [
+    #[cfg(not(feature = "arch-desktop"))]
     (Mode::Proxy, "Программы с прокси Windows"),
     (Mode::Tun, "Весь компьютер"),
     (Mode::Local, "Ручная настройка в приложениях"),
@@ -726,7 +727,7 @@ impl App {
         let bottom = y + height;
         let compact = height == SMALL_MODE_HEIGHT;
         let step = if compact { 33. } else { MODE_ROW };
-        let admin = height - 8. - 3. * step;
+        let admin = height - 8. - MODES.len() as f32 * step;
         let band = self.menu_band(frame, menu);
         let clip = if let Some(f) = frame {
             let shape = f.shape(Rect(button.0, y, button.2, 0.), menu);
@@ -823,7 +824,11 @@ impl App {
                 c.rounded(box_rect.shrink(1.5), 3., c.card);
             }
             c.text(
-                "Всегда от имени администратора",
+                if cfg!(feature = "arch-desktop") {
+                    "Запрос прав через polkit"
+                } else {
+                    "Всегда от имени администратора"
+                },
                 Rect(x + 40., center - 16., MENU_WIDTH - 52., 17.),
                 13.,
                 true,
@@ -831,7 +836,11 @@ impl App {
                 0,
             );
             c.text(
-                "Со следующего запуска",
+                if cfg!(feature = "arch-desktop") {
+                    "Только для VPN (TUN)"
+                } else {
+                    "Со следующего запуска"
+                },
                 Rect(x + 40., center, MENU_WIDTH - 52., 14.),
                 if compact { 11. } else { 12. },
                 false,

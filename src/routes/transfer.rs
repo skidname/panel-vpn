@@ -31,6 +31,12 @@ fn safe_path(s: &str) -> bool {
 // Use the recipient's profile directory for apps installed under the home
 // folder. Do not expand any other environment variables or access an EXE.
 fn key(s: &str, export: bool) -> R<String> {
+    if cfg!(feature = "arch-desktop") && local_exe(s) {
+        if s.starts_with("/home/") || s.split('/').any(|p| p == ".." || p == ".") {
+            return Err("Удалите личные пути Linux из передаваемых правил");
+        }
+        return Ok(s.to_owned());
+    }
     if export && local_exe(s) {
         if !safe_path(s) {
             return Err(INVALID);
@@ -118,6 +124,9 @@ fn decode(bytes: &[u8]) -> R<Rules> {
     let rules = Rules::from_json(&routes);
     // Reject unknown IDs, duplicate rules, missing fields, invalid modes and
     // extra settings rather than silently dropping a VPN exception.
+    if cfg!(feature = "arch-desktop") && rules.zap.enabled {
+        return Err("Перед экспортом в Windows отключите «Запрет»");
+    }
     if rules.json() != routes {
         return Err(INVALID);
     }

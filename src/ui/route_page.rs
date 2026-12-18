@@ -607,10 +607,18 @@ impl App {
                 "zenbrowser" => "zen.exe · zen-browser.exe",
                 _ => item.domains.split_whitespace().next().unwrap_or(item.names),
             };
+            let detail = if cfg!(feature = "arch-desktop") {
+                item.domains
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("Приложение Linux")
+            } else {
+                detail
+            };
             (item.title, detail, right - 24.)
         } else {
             let key = self.editor.draft.key(id);
-            let path = key.contains('\\');
+            let path = key.contains('\\') || key.starts_with('/');
             chrome::icon(
                 c,
                 if path { Icon::Folder } else { Icon::Globe },
@@ -864,12 +872,20 @@ impl App {
             (
                 Icon::Folder,
                 "Программа",
-                "Выберите файл EXE или вставьте полный путь к нему.",
+                if cfg!(feature = "arch-desktop") {
+                    "Укажите путь Linux, например /usr/bin/firefox."
+                } else {
+                    "Выберите файл EXE или вставьте полный путь к нему."
+                },
             ),
             (
                 Icon::Terminal,
                 "PID процесса",
-                "Введите PID из диспетчера задач. Panel запомнит EXE.",
+                if cfg!(feature = "arch-desktop") {
+                    "Введите PID Linux. Panel сохранит путь из /proc."
+                } else {
+                    "Введите PID из диспетчера задач. Panel запомнит EXE."
+                },
             ),
             (
                 Icon::Globe,
@@ -904,7 +920,11 @@ impl App {
             c,
             Rect(x, bottom, 144., 36.),
             Act::Route(Browse),
-            "Выбрать EXE",
+            if cfg!(feature = "arch-desktop") {
+                "Выбрать файл"
+            } else {
+                "Выбрать EXE"
+            },
             true,
             false,
             13.,

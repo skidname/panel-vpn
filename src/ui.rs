@@ -219,6 +219,7 @@ impl App {
         let mode = match prefs["mode"].as_str() {
             Some("tun") => Mode::Tun,
             Some("local") => Mode::Local,
+            _ if cfg!(feature = "arch-desktop") => Mode::Tun,
             _ => Mode::Proxy,
         };
         let mut app = Self {
@@ -273,7 +274,8 @@ impl App {
             selection: None,
             favs,
             mode,
-            always_admin: prefs["always_admin"].as_bool().unwrap_or(false),
+            always_admin: cfg!(feature = "arch-desktop")
+                || prefs["always_admin"].as_bool().unwrap_or(false),
             close_to_tray: prefs["close_to_tray"].as_bool().unwrap_or(false),
             tray: Tray::default(),
             updates: Updates::new(&prefs),
@@ -1293,6 +1295,20 @@ impl App {
         }
         if !matches!(a, Act::Mode | Act::AlwaysAdmin) {
             self.choosing = false;
+        }
+        #[cfg(feature = "arch-desktop")]
+        match a {
+            Act::AlwaysAdmin => {
+                self.notify("Panel запросит права через polkit только для TUN");
+                return;
+            }
+            Act::AutoUpdates | Act::CheckUpdates => {
+                if let Err(e) = self.updates.open(self.hwnd, false) {
+                    self.notify(e);
+                }
+                return;
+            }
+            _ => (),
         }
         match a {
             Act::Debug => self.toggle_debug(),
