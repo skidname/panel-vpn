@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Panel
+GenericName=VPN client
+GenericName[ru]=Клиент VPN
+Exec=panel-vpn
+Icon=panel-vpn
+Terminal=false
+Categories=Network;Qt;
+StartupNotify=true
+Keywords=VPN;Proxy;TUN;
