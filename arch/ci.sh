@@ -1,25 +1,18 @@
 #!/bin/bash
 set -euo pipefail
-pacman -Syu --noconfirm --needed rust curl polkit nftables iproute2 sing-box pyside6 qt6-wayland weston ttf-dejavu
+pacman -Syu --noconfirm --needed rustup mingw-w64-gcc wine xorg-xwayland xorg-server-xvfb xorg-xauth xdotool imagemagick curl polkit nftables iproute2 sing-box ttf-dejavu python
 sing-box version
 useradd -m builder
 cd /home/builder
-cp -r /project/{arch,src,assets,installer,fonts} .
+cp -r /project/{arch,src,assets,installer,fonts,Cargo.toml,Cargo.lock,build.rs,panel.manifest,panel.ico} .
 chown -R builder:builder arch
+runuser -u builder -- rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnu
+runuser -u builder -- rustup default stable
 runuser -u builder -- bash -c 'cd arch && makepkg --noconfirm --cleanbuild'
 pacman -U --noconfirm arch/panel-vpn-*.pkg.tar.zst
 runuser -u builder -- python arch/network_test.py local
 python arch/network_test.py tun
-runuser -u builder -- bash -ec '
-  export XDG_RUNTIME_DIR=$(mktemp -d)
-  export WAYLAND_DISPLAY=wayland-panel
-  export QT_QPA_PLATFORM=wayland
-  weston --backend=headless --socket=$WAYLAND_DISPLAY --idle-time=0 --width=1440 --height=900 &
-  pid=$!
-  for _ in {1..100}; do test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" && break; sleep .1; done
-  python arch/gui_test.py
-  kill "$pid"
-'
+runuser -u builder -- xvfb-run -a -s '-screen 0 1366x850x24' bash arch/gui_test.sh
 cp arch/panel-vpn-*.pkg.tar.zst /output/
 cp page-*.png /output/
 cd /output

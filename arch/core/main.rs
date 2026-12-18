@@ -50,33 +50,8 @@ fn run() -> R<Value> {
     }
     let v: Value = serde_json::from_str(&line).map_err(|_| "Проверьте формат запроса")?;
     match command.as_str() {
-        "merge" => {
-            let mut merged = profiles::batch::merge(&v["data"], v["input"].as_str())?;
-            let old = v["data"]["profiles"]
-                .as_array()
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            merged["remap"] = json!(profiles::batch::remap(
-                old,
-                merged["profiles"].as_array().unwrap()
-            ));
-            Ok(merged)
-        }
-        "catalog" => Ok(json!({
-            "groups":routes::GROUPS,
-            "apps":routes::CATALOG.iter().map(|e|json!([e.id,e.group,e.title])).collect::<Vec<_>>(),
-            "presets":routes::PRESETS.iter().enumerate().map(|(i,(name,_))|{
-                let mut r=routes::Rules::default(); r.preset(i); json!([name,r.json()])
-            }).collect::<Vec<_>>()
-        })),
-        "rules" => {
-            let mut r = rules(&v["routes"])?;
-            if let Some(s) = v["add"].as_str() {
-                r.add(s)?;
-            }
-            Ok(r.json())
-        }
-        "tun" | "local" | "check" => runtime::run(&command, &v),
+        "fetch" => profiles::fetch(&v),
+        "tun" | "local" | "check" | "probes" => runtime::run(&command, &v),
         _ => Err("Неизвестная команда"),
     }
 }

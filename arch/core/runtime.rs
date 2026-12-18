@@ -19,7 +19,7 @@ const SING: &str = "/usr/bin/sing-box";
 const XRAY: &str = "/usr/bin/xray";
 
 #[derive(PartialEq, Copy, Clone)]
-enum Mode {
+pub enum Mode {
     Tun,
     Local,
 }
@@ -38,6 +38,7 @@ fn interface(ip: IpAddr) -> Option<String> {
 include!("../../src/engine/config.rs");
 include!("../../src/engine/endpoint.rs");
 include!("../../src/engine/family.rs");
+include!("../../src/engine/probes.rs");
 include!("../../src/engine/controller.rs");
 include!("../../src/engine/xray_kernel.rs");
 include!("../../src/engine/xray_config.rs");
@@ -72,7 +73,7 @@ impl Process {
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::inherit());
         let parent = std::process::id() as i32;
         // The helper also watches the GUI pipe. If the helper itself dies,
         // notify the child even if it is still starting up.
@@ -92,47 +93,6 @@ impl Process {
     }
 }
 
-fn probe(ctrl: Controller) {
-    let reachable = |address: &str| {
-        let url = format!("https://{address}/");
-        ctrl.check(
-            "tunnel",
-            &url::form_urlencoded::byte_serialize(url.as_bytes()).collect::<String>(),
-        )
-        .is_some()
-    };
-    let ipv6 = thread::scope(|s| {
-        let a = s.spawn(|| reachable("[2001:4860:4860::8888]"));
-        reachable("[2606:4700:4700::1111]") || a.join().unwrap_or(true)
-    });
-    if !ipv6 && (reachable("1.1.1.1") || reachable("8.8.8.8")) && ctrl.use_ipv4() {
-        println!("{}", json!({"ipv4":true}));
-    }
-}
-
-fn report(ctrl: Controller) {
-    if let Some(mut rd) = request(ctrl.port, &ctrl.token, "/traffic") {
-        loop {
-            let mut line = String::new();
-            if rd
-                .by_ref()
-                .take(2048)
-                .read_line(&mut line)
-                .unwrap_or_default()
-                == 0
-            {
-                break;
-            }
-            if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                println!(
-                    "{}",
-                    json!({"down":v["down"].as_u64().unwrap_or(0),"up":v["up"].as_u64().unwrap_or(0)})
-                );
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 pub fn configuration_for_test() -> Value {
     config(
@@ -145,32 +105,66 @@ pub fn configuration_for_test() -> Value {
 }
 
 pub fn run(action: &str, v: &Value) -> R<Value> {
-    let tun = action != "local";
-    let out = profiles::outbound(&v["out"])?;
-    let policy = rules(&v["routes"])?;
+    let tun = matches!(action, "tun" | "check");
     let socket = listen()?;
     let ctrl = Controller {
         port: socket.local_addr().map_err(|_| START)?.port(),
         token: id()?,
     };
-    let mut cfg = config(
-        &out,
-        if tun { Mode::Tun } else { Mode::Local },
-        10808,
-        ctrl.port,
-        &ctrl.token,
-    );
-    cfg["log"] = json!({"level":"error"});
-    prepare_endpoint(&mut cfg)?;
+    let mut listeners = Vec::new();
+    let mut ports = Vec::<Option<u16>>::new();
+    let mut reserve = || -> R<u16> {
+        let sock = listen()?;
+        let port = sock.local_addr().map_err(|_| START)?.port();
+        listeners.push(sock);
+        Ok(port)
+    };
+    let mut port = 10808;
+    let mut cfg = if action == "probes" {
+        let list = v["profiles"]
+            .as_array()
+            .filter(|l| (1..=6).contains(&l.len()))
+            .ok_or(START)?;
+        let entries = list.iter().map(profiles::outbound).collect::<R<Vec<_>>>()?;
+        let mut cfg = probe_config(&entries, 0, ctrl.port, &ctrl.token);
+        prepare_probes(&mut cfg);
+        for i in 0..list.len() {
+            let slot = if v["locate"][i] == true {
+                let p = reserve()?;
+                add_trace_route(&mut cfg, p, &format!("probe{i}"));
+                Some(p)
+            } else {
+                None
+            };
+            ports.push(slot);
+        }
+        cfg
+    } else {
+        let out = profiles::outbound(&v["out"])?;
+        let mut cfg = config(
+            &out,
+            if tun { Mode::Tun } else { Mode::Local },
+            port,
+            ctrl.port,
+            &ctrl.token,
+        );
+        prepare_endpoint(&mut cfg)?;
+        cfg
+    };
     if tun {
         cfg["inbounds"][0]["auto_redirect"] = json!(true);
         cfg["inbounds"][0]["interface_name"] = json!("panel0");
+        let policy = rules(&v["routes"])?;
         policy.apply(&mut cfg);
         if policy.selected.is_empty() {
             full_tun_guard(&mut cfg);
         } else {
             split_guard(&mut cfg, direct_ipv4_only());
         }
+    }
+    if tun && v["locate"] == true {
+        port = reserve()?;
+        add_trace_route(&mut cfg, port, "tunnel");
     }
     if action == "check" {
         let mut p = Process::spawn(SING, &["check", "-c", "stdin"], &cfg)?;
@@ -206,6 +200,7 @@ pub fn run(action: &str, v: &Value) -> R<Value> {
         }
         sidecar = Some(p);
     }
+    drop(listeners);
     drop(socket);
     let mut child = Process::spawn(SING, &["run", "-c", "stdin"], &cfg)?;
     let start = Instant::now();
@@ -227,17 +222,10 @@ pub fn run(action: &str, v: &Value) -> R<Value> {
             return Ok(json!({"stopped":true}));
         }
     }
-    println!("{}", json!({"ready":true}));
-    let traffic = ctrl.clone();
-    thread::spawn(move || report(traffic));
-    if tun {
-        let c = ctrl.clone();
-        thread::spawn(move || probe(c));
-    }
-    thread::spawn(move || loop {
-        println!("{}", json!({"delay":ctrl.delay()}));
-        thread::sleep(Duration::from_secs(30));
-    });
+    println!(
+        "{}",
+        json!({"ready":true,"token":ctrl.token,"ctrl":ctrl.port,"port":port,"ports":ports})
+    );
     while rx.recv_timeout(Duration::from_millis(200)).is_err() {
         if !child.running() || sidecar.as_mut().is_some_and(|p| !p.running()) {
             return Err("Ядро остановлено");

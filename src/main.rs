@@ -4,6 +4,7 @@ mod console;
 mod country;
 mod diagnostics;
 mod earth;
+#[cfg_attr(feature="arch-desktop", path="arch_engine.rs")]
 mod engine;
 mod journal;
 mod paint;

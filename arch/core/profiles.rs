@@ -9,15 +9,16 @@ use std::{
     process::{Command, Stdio},
 };
 use url::Url;
-use zeroize::Zeroizing;
+
 pub type R<T> = Result<T, &'static str>;
 const PARSE: &str = "Нет поддерживаемых серверов. Проверьте формат ссылки";
 const HTTP: &str = "Не удалось загрузить подписку по HTTPS";
 const LIMIT: usize = 4 * 1024 * 1024;
 
 include!("../../src/profiles/parse.rs");
-pub mod batch {
-    include!("../../src/profiles/batch.rs");
+pub fn fetch(v: &Value) -> R<Value> {
+    let url = Url::parse(v["url"].as_str().ok_or(HTTP)?).map_err(|_| HTTP)?;
+    Ok(json!(get_https(&url, LIMIT)?))
 }
 
 // Only allow the structured outbound subset understood by Panel. Never pass

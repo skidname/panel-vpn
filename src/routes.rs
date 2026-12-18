@@ -609,6 +609,7 @@ mod tests {
                 rules.zap.enabled = true;
                 let mut cfg = base(Mode::Tun);
                 rules.apply(&mut cfg);
+                crate::engine::split_guard(&mut cfg, true);
                 // Replace interfaces and outbound transports only. Keep the
                 // actual rules and implicit final destination of the TUN config.
                 let address = bind().local_addr().unwrap();
@@ -622,7 +623,8 @@ mod tests {
                     .as_object_mut()
                     .unwrap()
                     .remove("auto_detect_interface");
-                cfg.as_object_mut().unwrap().remove("experimental");
+                cfg["experimental"]["clash_api"]["external_controller"] =
+                    json!(bind().local_addr().unwrap().to_string());
                 cfg["dns"] = base(Mode::Local)["dns"].take();
                 let mut guard = Guard(core().args(["run", "-c", "stdin"]).spawn().unwrap());
                 guard

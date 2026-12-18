@@ -6,6 +6,6 @@ GenericName[ru]=Клиент VPN
 Exec=panel-vpn
 Icon=panel-vpn
 Terminal=false
-Categories=Network;Qt;
+Categories=Network;
 StartupNotify=true
 Keywords=VPN;Proxy;TUN;

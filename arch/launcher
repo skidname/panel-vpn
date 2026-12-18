@@ -1,5 +1,123 @@
-#!/bin/sh
-if [ -n "$WAYLAND_DISPLAY" ] && [ -z "$QT_QPA_PLATFORM" ]; then
-  export QT_QPA_PLATFORM='wayland;xcb'
-fi
-exec /usr/bin/python -I /usr/lib/panel-vpn/panel.py "$@"
+#!/usr/bin/python -I
+"""Run the shared desktop without privileges. Only the TUN worker uses polkit."""
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import socketserver
+import subprocess
+import sys
+import threading
+
+CORE = "/usr/lib/panel-vpn/panel-core"
+DESKTOP = "/usr/lib/panel-vpn/Panel.exe"
+KEY = secrets.token_hex(32)
+LIMIT = 2 * 1024 * 1024
+
+
+def auth(side, challenge):
+    return hashlib.sha256(f"{side}:{challenge}:{KEY}".encode()).hexdigest().encode()
+
+
+class Session(socketserver.StreamRequestHandler):
+    def handle(self):
+        try:
+            self.request.settimeout(8)
+            header = self.rfile.readline(150).split()
+            if len(header) != 2 or len(header[0]) != 64:
+                return
+            challenge = header[0].decode("ascii")
+            if not hmac.compare_digest(header[1], auth("gui", challenge)):
+                return
+            self.wfile.write(auth("host", challenge) + b"\n")
+            raw = self.rfile.readline(LIMIT)
+            if not raw.endswith(b"\n"):
+                return
+            data = json.loads(raw)
+            command = data["cmd"]
+            self.request.settimeout(None)
+            if command == "pid":
+                path = os.readlink(f'/proc/{int(data["pid"])}/exe')
+                self.wfile.write(path.encode())
+            elif command == "https":
+                result = subprocess.run([CORE, "fetch"], input=raw, capture_output=True, timeout=25)
+                if result.returncode == 0:
+                    self.wfile.write(json.loads(result.stdout).encode())
+            elif command in ("local", "tun", "probes"):
+                self.network(command, raw, data)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            return
+
+    def network(self, command, raw, data):
+        if data.get("xray") and not Path("/usr/bin/xray").is_file():
+            self.wfile.write(b'{"reason":"xray"}\n')
+            return
+        args = [CORE, command]
+        if command == "tun":
+            args[:0] = ["/usr/bin/pkexec", "--disable-internal-agent"]
+        # Never pass the per-launch secret, profile or URL via a child command line.
+        with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, bufsize=0) as worker:
+            def watch():
+                try:
+                    self.rfile.read(1)
+                except OSError:
+                    pass
+                finally:
+                    worker.stdin.close()
+
+            ready = threading.Event()
+
+            def events():
+                try:
+                    for line in iter(worker.stderr.readline, b""):
+                        if ready.is_set():
+                            self.wfile.write(line)
+                except OSError:
+                    pass
+
+            try:
+                threading.Thread(target=events, daemon=True).start()
+                worker.stdin.write(raw)
+                threading.Thread(target=watch, daemon=True).start()
+                first = worker.stdout.readline(16384)
+                if first and json.loads(first).get("ready"):
+                    self.wfile.write(first)
+                    ready.set()
+                    worker.wait()
+                else:
+                    code = worker.wait(timeout=6)
+                    self.wfile.write(b'{"reason":"auth"}\n' if code in (126,127) else b'{"reason":"start"}\n')
+            finally:
+                worker.stdin.close()
+                self.request.shutdown(socket.SHUT_RDWR)
+
+
+class Bridge(socketserver.ThreadingTCPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        pass  # malformed requests never go to logs
+
+
+def main():
+    if os.geteuid() == 0:
+        sys.exit("Run panel-vpn as your desktop user.")
+    os.umask(0o077)
+    home = Path(os.environ.get("XDG_DATA_HOME") or Path.home()/".local/share") / "panel-vpn"
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    env = os.environ.copy()
+    env.update(WINEPREFIX=str(home/"desktop"), WINEDEBUG="-all",
+               WINEDLLOVERRIDES="mscoree,mshtml=", PANEL_SESSION=KEY)
+    with Bridge(("127.0.0.1", 0), Session) as server:
+        env["PANEL_PORT"] = str(server.server_address[1])
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        args = ["--debug"] if "--debug" in sys.argv else []
+        return subprocess.call(["/usr/bin/wine", DESKTOP, *args], env=env, cwd=home)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

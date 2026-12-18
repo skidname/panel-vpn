@@ -6,14 +6,15 @@ pkgdesc="Panel VPN desktop client for Wayland and X11"
 arch=('x86_64')
 url="https://github.com/skidname/panel-vpn"
 license=('LicenseRef-Panel')
-depends=('glibc' 'gcc-libs' 'python' 'pyside6' 'qt6-wayland' 'sing-box>=1.14.9' 'sing-box<1.15' 'iproute2' 'polkit' 'nftables' 'curl' 'ca-certificates')
-makedepends=('cargo')
+depends=('glibc' 'gcc-libs' 'python' 'wine' 'xorg-xwayland' 'sing-box>=1.14.9' 'sing-box<1.15' 'iproute2' 'polkit' 'nftables' 'curl' 'ca-certificates')
+makedepends=('cargo' 'mingw-w64-gcc' 'rustup')
 optdepends=('hyprpolkitagent: graphical polkit prompt on Hyprland'
             'xray: optional Xray core'
             'ttf-dejavu: Cyrillic font')
 options=('!debug' '!lto')
 
 build() {
+  CARGO_TARGET_DIR="$srcdir/desktop" cargo build --locked --release --target x86_64-pc-windows-gnu --features arch-desktop --manifest-path "$startdir/../Cargo.toml"
   CARGO_TARGET_DIR="$srcdir/target" cargo build --release --locked --manifest-path "$startdir/Cargo.toml"
 }
 
@@ -23,12 +24,11 @@ check() {
 
 package() {
   install -Dm755 "$srcdir/target/release/panel-core" "$pkgdir/usr/lib/panel-vpn/panel-core"
-  install -Dm644 "$startdir/panel.py" "$pkgdir/usr/lib/panel-vpn/panel.py"
+  install -Dm644 "$srcdir/desktop/x86_64-pc-windows-gnu/release/panel.exe" "$pkgdir/usr/lib/panel-vpn/Panel.exe"
   install -Dm755 "$startdir/launcher" "$pkgdir/usr/bin/panel-vpn"
   install -Dm644 "$startdir/panel-vpn.desktop" "$pkgdir/usr/share/applications/panel-vpn.desktop"
   install -Dm644 "$startdir/panel-vpn.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/panel-vpn.svg"
   install -Dm644 "$startdir/../installer/TERMS.txt" "$pkgdir/usr/share/licenses/$pkgname/TERMS.txt"
-  install -Dm644 "$startdir"/../fonts/Inter-*.ttf -t "$pkgdir/usr/lib/panel-vpn/fonts/"
   install -Dm644 "$startdir/../fonts/LICENSE.txt" "$pkgdir/usr/share/licenses/$pkgname/Inter.txt"
   install -Dm644 "$startdir/README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
 }

@@ -27,21 +27,7 @@ const PROXY: &str = "Не удалось переключить системны
 const FAIL: &str = "Не удалось запустить ядро. Проверьте профиль и режим";
 const RESTORE: &str = "Проверьте системный прокси в параметрах Windows";
 const FILE: &str = "proxy-backup.dat";
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Mode {
-    Proxy,
-    Tun,
-    Local,
-}
-impl Mode {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Proxy => "Системный прокси",
-            Self::Tun => "VPN (TUN)",
-            Self::Local => "Локальный прокси",
-        }
-    }
-}
+include!("engine/mode.rs");
 pub fn admin() -> bool {
     unsafe { IsUserAnAdmin() != 0 }
 }
@@ -180,143 +166,13 @@ fn listen() -> R<TcpListener> {
 include!("engine/endpoint.rs");
 include!("engine/config.rs");
 include!("engine/family.rs");
-pub enum Sample {
-    Traffic(u64, u64, u64),
-    Latency(u64, Option<u64>),
-}
-include!("engine/controller.rs");
-fn traffic(ctrl: u16, key: String, serial: u64, tx: Sender<Sample>) {
-    let Some(mut rd) = request(ctrl, &key, "/traffic") else {
-        return;
-    };
-    loop {
-        let mut line = String::new();
-        if rd.by_ref().take(2048).read_line(&mut line).unwrap_or(0) == 0 {
-            break;
-        }
-        if let Ok(v) = serde_json::from_str::<Value>(&line) {
-            let data = Sample::Traffic(
-                serial,
-                v["down"].as_u64().unwrap_or(0),
-                v["up"].as_u64().unwrap_or(0),
-            );
-            if tx.send(data).is_err() {
-                break;
-            }
-        }
-    }
-}
+include!("engine/monitor.rs");
 pub fn core_path() -> PathBuf {
     std::env::current_exe()
         .unwrap_or_default()
         .with_file_name("sing-box.exe")
 }
-impl Controller {
-    fn check_families(&self, journal: Journal) {
-        let reachable = |address: &str| {
-            let url = format!("https://{address}/");
-            let encoded: String = url::form_urlencoded::byte_serialize(url.as_bytes()).collect();
-            let started = Instant::now();
-            let delay = self.check("tunnel", &encoded);
-            journal.debug().event(format_args!(
-                "tun.probe endpoint={address} latency_ms={delay:?} elapsed_ms={}",
-                started.elapsed().as_millis()
-            ));
-            delay.is_some()
-        };
-        let ipv6_ok = thread::scope(|scope| {
-            let google = scope.spawn(|| reachable("[2001:4860:4860::8888]"));
-            let cloudflare = reachable("[2606:4700:4700::1111]");
-            google.join().unwrap_or(true) || cloudflare
-        });
-        if !ipv6_ok && (reachable("1.1.1.1") || reachable("8.8.8.8")) {
-            if self.use_ipv4() {
-                journal.ipv4_fallback();
-            } else {
-                journal
-                    .debug()
-                    .event(format_args!("tun.ipv4_fallback switch_failed"));
-            }
-        }
-    }
-}
-
-fn prepare_probes(cfg: &mut Value) {
-    // Resolve each distinct server once per batch. A failed lookup must not
-    // prevent the other profiles from being measured.
-    let mut pending = std::collections::HashMap::<String, Vec<usize>>::new();
-    for (i, p) in cfg["outbounds"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .enumerate()
-    {
-        if let Some(host) = p["server"]
-            .as_str()
-            .filter(|s| s.trim_matches(['[', ']']).parse::<IpAddr>().is_err())
-        {
-            pending.entry(host.into()).or_default().push(i);
-        }
-    }
-    thread::scope(|scope| {
-        let jobs: Vec<_> = pending
-            .into_iter()
-            .map(|(host, ids)| {
-                scope.spawn(move || {
-                    let result = resolve_endpoint(&host);
-                    (host, ids, result)
-                })
-            })
-            .collect();
-        for job in jobs {
-            if let Ok((host, ids, Ok(ips))) = job.join() {
-                for i in ids {
-                    let _ = apply_endpoint(cfg, i, &host, &ips);
-                }
-            }
-        }
-    });
-}
-
-fn probe_config(profiles: &[Value], port: u16, ctrl: u16, key: &str) -> Value {
-    let mut cfg = config(&profiles[0], Mode::Local, port, ctrl, key);
-    // Only the authenticated loopback controller is listening. No proxy
-    // listener, TUN interface, changes to Windows routes or system proxy.
-    cfg["inbounds"] = json!([]);
-    cfg["log"] = json!({"disabled":true});
-    cfg["outbounds"] = Value::Array(
-        profiles
-            .iter()
-            .enumerate()
-            .map(|(index, out)| {
-                let mut out = out.clone();
-                out["tag"] = json!(format!("probe{index}"));
-                out
-            })
-            .collect(),
-    );
-    cfg["route"]["final"] = json!("probe0");
-    cfg
-}
-
-// A trace request must use the exact outbound being tested. This dedicated
-// loopback listener accepts CONNECT only for the HTTPS location endpoint.
-fn add_trace_route(cfg: &mut Value, port: u16, outbound: &str) {
-    let tag = format!("trace-{port}");
-    cfg["inbounds"].as_array_mut().unwrap().push(json!({
-        "type":"http","tag":tag,"listen":"127.0.0.1","listen_port":port
-    }));
-    let rules = cfg["route"]
-        .as_object_mut()
-        .unwrap()
-        .entry("rules")
-        .or_insert_with(|| json!([]))
-        .as_array_mut()
-        .unwrap();
-    rules.insert(0, json!({"inbound":tag,"action":"reject"}));
-    rules.insert(0,json!({"inbound":tag,"domain":"www.cloudflare.com","port":443,"action":"route","outbound":outbound}));
-}
-
+include!("engine/probes.rs");
 impl Core {
     pub fn controller(&self) -> Controller {
         self.control.clone()

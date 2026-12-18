@@ -3,6 +3,9 @@ name="panel"
 version="1.7.1"
 edition="2021"
 
+[features]
+arch-desktop = []
+
 [dependencies]
 utopia-geo="0.1.0"
 ab_glyph="0.2.32"

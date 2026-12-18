@@ -32,7 +32,7 @@ fn direct_ipv4_only() -> bool {
 
 // Match the same ordered policy as Rules::apply. Never switch an outbound.
 // A direct IPv4-only link and an IPv4-only VPN exit are independent conditions.
-fn split_guard(cfg: &mut Value, direct_off: bool) {
+pub(crate) fn split_guard(cfg: &mut Value, direct_off: bool) {
     cfg["experimental"]["clash_api"]["default_mode"] = json!("Rule");
     let fallback = cfg["route"]["final"].clone();
     let rules = cfg["route"]["rules"].as_array_mut().unwrap();
