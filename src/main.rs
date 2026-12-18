@@ -42,6 +42,7 @@ thread_local! {static STATE:RefCell<Option<App>>=const{RefCell::new(None)};}
 const CLASS: windows_sys::core::PCWSTR = w!("LocalPanel.SingleWindow.v1");
 const WM_ENGINE_EVENT: u32 = WM_APP + 1;
 const WM_BROWSE_ROUTE: u32 = WM_APP + 3;
+const WM_RULES_FILE: u32 = WM_APP + 4;
 fn wake_window(hwnd: usize) {
     if hwnd != 0 {
         unsafe {
@@ -579,7 +580,73 @@ unsafe fn browse_route(hwnd: HWND) {
         redraw(hwnd);
     }
 }
+// File dialogs run a nested message loop. Don't hold a RefCell borrow while
+// Windows can dispatch paints, network notifications or tray messages.
+unsafe fn rules_dialog(hwnd: HWND, save: bool) {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
+    use windows_sys::Win32::UI::Controls::Dialogs::*;
+    if !STATE.with(|s| {
+        s.try_borrow()
+            .is_ok_and(|v| v.as_ref().is_some_and(App::file_dialog_allowed))
+    }) {
+        return;
+    }
+    let mut buffer = vec![0u16; 32768];
+    if save {
+        let default = profiles::wide("Panel-rules.panel");
+        buffer[..default.len()].copy_from_slice(&default);
+    }
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: w!("Правила Panel (*.panel)\0*.panel\0"),
+        lpstrDefExt: w!("panel"),
+        lpstrTitle: if save {
+            w!("Экспорт маршрутов и настроек «Запрета»")
+        } else {
+            w!("Импорт правил Panel")
+        },
+        lpstrFile: buffer.as_mut_ptr(),
+        nMaxFile: buffer.len() as u32,
+        Flags: OFN_PATHMUSTEXIST
+            | OFN_NOCHANGEDIR
+            | OFN_EXPLORER
+            | OFN_HIDEREADONLY
+            | OFN_DONTADDTORECENT
+            | if save {
+                OFN_OVERWRITEPROMPT
+            } else {
+                OFN_FILEMUSTEXIST
+            },
+        ..zeroed()
+    };
+    let ok = if save {
+        GetSaveFileNameW(&mut dialog)
+    } else {
+        GetOpenFileNameW(&mut dialog)
+    };
+    let error = if ok == 0 { CommDlgExtendedError() } else { 0 };
+    if ok == 0 && error == 0 {
+        return;
+    }
+    let len = buffer.iter().position(|&x| x == 0).unwrap_or(buffer.len());
+    let path = PathBuf::from(OsString::from_wide(&buffer[..len]));
+    STATE.with(|s| {
+        if let Some(a) = s.borrow_mut().as_mut() {
+            if error != 0 {
+                a.notify("Не удалось открыть окно выбора файла");
+            } else {
+                a.rules_file(&path, save);
+            }
+        }
+    });
+    redraw(hwnd);
+}
 unsafe extern "system" fn wnd(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if m == WM_RULES_FILE {
+        rules_dialog(hwnd, wp != 0);
+        return 0;
+    }
     if m == WM_BROWSE_ROUTE {
         browse_route(hwnd);
         return 0;

@@ -467,6 +467,9 @@ mod tests {
                     ("source-compact", true, true),
                     ("source-wide", false, true),
                     ("source-picker", false, true),
+                    ("rules-preview", true, true),
+                    ("rules-wide", false, true),
+                    ("rules-saved", true, false),
                 ] {
                     if file.starts_with("source") {
                         let rows=(0..23).map(|i|serde_json::json!({"label":if i%2==0{"Berlin"}else{"Stockholm"},"owners":[i%2+1],"out":{"type":if i==0{"shadowsocks"}else{"vless"},"plugin":if i==0{Some("v2ray-plugin")}else{None}}})).collect::<Vec<_>>();
@@ -476,7 +479,20 @@ mod tests {
                     app.dark = dark;
                     app.small = small;
                     app.motion = false;
-                    if file.starts_with("xray") {
+                    if file.starts_with("rules") {
+                        let mut rules = crate::routes::Rules::default();
+                        rules.preset(2);
+                        rules.add("example.test").unwrap();
+                        rules.zap.enabled = true;
+                        let p = profiles::dir().join("preview.panel");
+                        crate::routes::transfer::write(&p, &rules).unwrap();
+                        app.action(Act::Settings);
+                        app.action(Act::Transfer(ui::TransferAction::Open));
+                        app.rules_file(&p, false);
+                        if file == "rules-saved" {
+                            app.action(Act::Transfer(ui::TransferAction::Apply));
+                        }
+                    } else if file.starts_with("xray") {
                         app.action(Act::Settings);
                         app.action(Act::Kernel(crate::engine::Kernel::Xray));
                     } else if file == "source-picker" {

@@ -1,5 +1,6 @@
 //! Split routing for the TUN inbound only. Profile probes and DNS keep their
 //! own outbound. Custom apps are stored by image path, never by a reusable PID.
+pub mod transfer;
 use crate::profiles::R;
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, path::Path, sync::LazyLock};

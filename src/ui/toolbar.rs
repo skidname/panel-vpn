@@ -133,7 +133,9 @@ impl App {
         for (i, (a, _)) in ITEMS.into_iter().enumerate() {
             let r = self.tool_rect(i);
             let cy = self.icon_center_y(i);
-            let hot = if a == Act::Settings && self.page == 4 || self.press == Some(a) {
+            let hot = if a == Act::Settings && matches!(self.page, 4 | TRANSFER)
+                || self.press == Some(a)
+            {
                 1.
             } else {
                 self.heat(a)
@@ -198,7 +200,7 @@ mod tests {
         for mini in [false, true] {
             a.small = mini;
             a.hits.clear();
-            for id in [0,1,2,ZAPRET] {
+            for id in [0, 1, 2, ZAPRET] {
                 a.hits.push((a.tab_rect(id), Act::Tab(id)));
             }
             for (i, (act, _)) in ITEMS.into_iter().enumerate() {

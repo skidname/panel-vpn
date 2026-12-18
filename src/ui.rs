@@ -8,6 +8,8 @@ mod ping;
 mod route_page;
 pub use route_page::{RouteAction, ROUTES};
 mod settings;
+mod transfer;
+pub use transfer::{TransferAction, TRANSFER};
 mod sources;
 mod toolbar;
 mod zapret_page;
@@ -67,6 +69,7 @@ pub enum Act {
     Theme,
     Console,
     Settings,
+    Transfer(TransferAction),
     Tray,
     AutoUpdates,
     Experimental,
@@ -153,6 +156,7 @@ pub struct App {
     notified_version: String,
     pub flags: Option<Flags>,
     rules: crate::routes::Rules,
+    transfer: transfer::Transfer,
     editor: route_page::Editor,
     kernel: engine::Kernel,
     standalone: Option<crate::zapret::Standalone>,
@@ -251,6 +255,7 @@ impl App {
             countries: Countries::new(&data),
             flags: None,
             rules: crate::routes::Rules::from_json(&prefs["routes"]),
+            transfer: Default::default(),
             editor: route_page::Editor::default(),
             kernel: if prefs["engine"] == "Xray" {
                 engine::Kernel::Xray
@@ -470,7 +475,7 @@ impl App {
         );
     }
     fn tab_rect(&self, id: usize) -> Rect {
-        if id == 4 {
+        if matches!(id, 4 | TRANSFER) {
             return self.tool_rect(3);
         }
         let slot = if id == ZAPRET { 3 } else { id };
@@ -497,7 +502,7 @@ impl App {
     fn tabs(&mut self, c: &Canvas, register: bool) {
         let first = self.tab_rect(0);
         let active = match self.page {
-            0..=2 | 4 | ZAPRET => Some(self.indicator()),
+            0..=2 | 4 | ZAPRET | TRANSFER => Some(self.indicator()),
             _ => None,
         };
         c.tab_strip(self.size().0, first.1 + first.3, active);
@@ -845,6 +850,9 @@ impl App {
         }
         if switched {
             crate::transition::page(self, if self.experimental { 0.33 } else { 0.27 });
+        }
+        if switched && self.page == TRANSFER {
+            self.transfer = Default::default();
         }
         if switched && p == ZAPRET {
             self.zap_draft = self.rules.zap;
@@ -1293,6 +1301,7 @@ impl App {
                     self.notify(e)
                 }
             }
+            Act::Transfer(a) => self.transfer_action(a),
             Act::Routes => self.open_routes(),
             Act::Route(action) => self.route_action(action),
             Act::Settings | Act::UpdateDetails => {
@@ -1507,6 +1516,7 @@ impl App {
                 self.offset = 0;
                 SetFocus(self.edit);
             },
+            Act::Cancel if self.page == TRANSFER => self.transfer_action(TransferAction::Back),
             Act::Cancel if self.page == ROUTES => self.route_action(RouteAction::Back),
             Act::Cancel => {
                 self.notice.clear();
@@ -1614,6 +1624,10 @@ impl App {
         }
     }
     pub fn scroll(&mut self, d: i32) {
+        if self.page == TRANSFER {
+            self.transfer.page = self.transfer.page.saturating_add_signed(d as isize);
+            return;
+        }
         if self.page == ROUTES {
             self.scroll_routes(d);
             return;
@@ -1774,6 +1788,7 @@ impl App {
             1 => self.server_page(c),
             2 => self.stats(c),
             4 => self.settings(c),
+            TRANSFER => self.transfer_page(c),
             ROUTES => self.routes_page(c),
             ZAPRET => self.zap_page(c),
             _ => self.import_page(c),

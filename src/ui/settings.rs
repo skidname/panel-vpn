@@ -60,11 +60,20 @@ impl App {
         let detail_size = 12.5;
         c.text(
             "Настройки",
-            Rect(x, 77., width - 112., top - 82.),
+            Rect(x, 77., width - 247., top - 82.),
             self.responsive(22., 27.),
             true,
             c.ink,
             0,
+        );
+        self.button(
+            c,
+            Rect(right - 239., (top + 72.) / 2. - 17., 137., 34.),
+            Act::Transfer(TransferAction::Open),
+            "Перенос правил",
+            true,
+            false,
+            13.,
         );
         self.button(
             c,
