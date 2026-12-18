@@ -34,9 +34,45 @@ const LIMIT: usize = 4 * 1024 * 1024;
 pub fn dir() -> PathBuf {
     std::env::temp_dir().join(format!("panel-test-{}", std::process::id()))
 }
+fn storage_path(value: &str) -> Option<PathBuf> {
+    let value = value.trim_start_matches('\u{feff}').trim();
+    if value.contains(['\r', '\n', '\0']) || value.len() > 3072 {
+        return None;
+    }
+    let path = PathBuf::from(value);
+    let mut parts = path.components();
+    match parts.next() {
+        Some(std::path::Component::Prefix(prefix))
+            if matches!(prefix.kind(), std::path::Prefix::Disk(_)) => {}
+        _ => return None,
+    }
+    if !path.is_absolute()
+        || path.parent().is_none()
+        || parts.any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    Some(path)
+}
 #[cfg(not(test))]
 pub fn dir() -> PathBuf {
-    PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("LocalPanel")
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        std::env::current_exe()
+            .ok()
+            .map(|exe| exe.with_file_name("Panel.storage"))
+            .filter(|file| {
+                file.metadata()
+                    .is_ok_and(|m| m.is_file() && m.len() <= 3072)
+            })
+            .and_then(|file| fs::read_to_string(file).ok())
+            .and_then(|s| storage_path(&s))
+            .unwrap_or_else(|| {
+                PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
+                    .join("LocalPanel")
+            })
+    })
+    .clone()
 }
 fn protect(input: &[u8], decrypt: bool) -> R<Vec<u8>> {
     unsafe {
@@ -638,6 +674,22 @@ pub fn import(text: &str) -> R<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn storage_locations() {
+        for value in [
+            r".",
+            r"settings",
+            r"D:",
+            r"D:\",
+            r"\\host\share",
+            r"D:\private\..\other",
+            "D:\\bad\npath",
+        ] {
+            assert!(storage_path(value).is_none());
+        }
+        let local = r"D:\Мои файлы\Профили";
+        assert_eq!(storage_path(local), Some(PathBuf::from(local)));
+    }
     #[test]
     fn rejects_empty_profiles() {
         for body in ["", "  ", "{}", "[]", "null"] {
