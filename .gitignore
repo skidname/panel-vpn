@@ -1,0 +1,11 @@
+/target/
+/dist/
+*.dat
+*.tmp
+*.exe
+*.dll
+*.zip
+*.pdb
+.env*
+/.idea/
+/.vscode/
