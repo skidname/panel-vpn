@@ -60,6 +60,8 @@ pub enum Act {
     Tray,
     AutoUpdates,
     Experimental,
+    Debug,
+    LogsFolder,
     CheckUpdates,
     Download,
     Changes,
@@ -98,6 +100,9 @@ pub struct App {
     pub resize: Option<crate::transition::Resize>,
     pub viewport: Option<(f32, f32)>,
     journal: Journal,
+    debug_enabled: bool,
+    debug_frame: bool,
+    debug_heartbeat: Instant,
     pub hwnd: HWND,
     pub edit: HWND,
     tips: HWND,
@@ -188,12 +193,15 @@ impl App {
             Some("local") => Mode::Local,
             _ => Mode::Proxy,
         };
-        Self {
+        let mut app = Self {
             buffer: None,
             transition: None,
             resize: None,
             viewport: None,
             journal: Journal::default(),
+            debug_enabled: false,
+            debug_frame: false,
+            debug_heartbeat: Instant::now(),
             hwnd: null_mut(),
             edit: null_mut(),
             tips: null_mut(),
@@ -258,7 +266,17 @@ impl App {
             events: channel(),
             samples: channel(),
             guard: false,
+        };
+        if prefs["debug_enabled"] == true {
+            match app.journal.debug().start() {
+                Ok(()) => {
+                    app.debug_enabled = true;
+                    app.debug_state("app.start");
+                }
+                Err(e) => app.notify(e),
+            }
         }
+        app
     }
     pub fn size(&self) -> (f32, f32) {
         if let Some(viewport) = self.viewport {
@@ -337,9 +355,9 @@ impl App {
         ];
         let plain = |a| match a {
             Some(Act::Mode | Act::Exit | Act::SetMode(_)) => true,
-            Some(Act::AlwaysAdmin | Act::Tray | Act::AutoUpdates | Act::Experimental) => {
-                self.page != 4 || !self.experimental
-            }
+            Some(
+                Act::AlwaysAdmin | Act::Tray | Act::AutoUpdates | Act::Experimental | Act::Debug,
+            ) => self.page != 4 || !self.experimental,
             _ => false,
         };
         let list_item = matches!(
@@ -504,6 +522,81 @@ impl App {
     pub fn record_error(&self, message: &'static str) {
         self.journal.error(message)
     }
+    pub fn debug_state(&self, reason: &'static str) {
+        let log = self.journal.debug();
+        if !log.enabled() {
+            return;
+        }
+        let out = self
+            .items()
+            .get(self.selected)
+            .map(|p| &p["out"])
+            .unwrap_or(&Value::Null);
+        let policy = if self.mode != Mode::Tun {
+            "n/a"
+        } else if self.rules.selected.is_empty() {
+            "full"
+        } else if self.rules.only {
+            "only"
+        } else {
+            "except"
+        };
+        log.event(format_args!(
+            "{reason} s={} mode={:?} connected={} busy={} profiles={} protocol={} tls={} insecure={} reality={} policy={policy} selected_rules={} failed_check={} latency_ms={:?}",
+            self.serial, self.mode, self.active(), self.busy, self.count(),
+            crate::diagnostics::protocol(out), out["tls"]["enabled"] == true,
+            out["tls"]["insecure"] == true, out["tls"]["reality"]["enabled"] == true,
+            self.rules.selected.len(), self.test_failed, self.delay
+        ));
+        log.event(format_args!(
+            "ui.state page={} dpi={} compact={} animations={} experimental={} resizing={} transition={}",
+            self.page, (self.scale*96.).round(), self.small, self.motion, self.experimental,
+            self.resizing(), self.in_transition()
+        ));
+    }
+    pub fn debug_painted(&mut self, ok: bool) {
+        if self.debug_frame || !ok {
+            self.journal
+                .debug()
+                .event(format_args!("ui.paint page={} ok={ok}", self.page));
+            self.debug_frame = false;
+        }
+    }
+    pub fn enable_debug(&mut self) {
+        if self.debug_enabled {
+            return;
+        }
+        if let Err(e) = self.journal.debug().start() {
+            self.notify(e);
+            return;
+        }
+        self.debug_enabled = true;
+        self.debug_heartbeat = Instant::now();
+        self.debug_frame = true;
+        self.debug_state("debug.on");
+        if self.remember() {
+            self.notify("Запись включена · Panel-debug.log");
+        } else {
+            self.notify("Запись включена только до выхода из Panel");
+        }
+    }
+    fn toggle_debug(&mut self) {
+        if !self.debug_enabled {
+            self.enable_debug();
+            return;
+        }
+        self.debug_enabled = false;
+        self.debug_state("debug.off");
+        let result = self.journal.debug().stop();
+        if self.remember() {
+            self.notify(match result {
+                Ok(()) => "Запись остановлена · лог сохранён",
+                Err(e) => e,
+            });
+        } else {
+            self.notify("Запись остановлена. Настройка не сохранена");
+        }
+    }
     pub fn notify(&mut self, s: &str) {
         self.notice = s.into();
         self.notice_since = Instant::now()
@@ -525,6 +618,7 @@ impl App {
                 "close_to_tray": self.close_to_tray,
                 "auto_updates":self.updates.automatic,
                 "experimental_animations": self.experimental,
+                "debug_enabled":self.debug_enabled,
                 "routes": self.rules.json(),
                 "dismissed_version":self.updates.dismissed,
                 "mode": match self.mode {Mode::Tun=>"tun",Mode::Proxy=>"proxy",Mode::Local=>"local"}
@@ -669,6 +763,12 @@ impl App {
         }
     }
     fn goto(&mut self, p: usize) {
+        if self.debug_enabled {
+            self.journal
+                .debug()
+                .event(format_args!("ui.navigate from={} to={p}", self.page));
+            self.debug_frame = true;
+        }
         self.choosing = false;
         self.picker = false;
         if self.page == 1 && p == 1 {
@@ -724,6 +824,7 @@ impl App {
         }
     }
     pub fn connect(&mut self) {
+        self.debug_state("connect.request");
         if self.busy {
             return;
         }
@@ -732,6 +833,9 @@ impl App {
             return;
         }
         if self.mode == Mode::Tun && !engine::admin() {
+            self.journal
+                .debug()
+                .event(format_args!("connect.elevation requested"));
             if self.remember() {
                 match crate::elevate(self.hwnd, w!("--resume-tun")) {
                     Ok(()) => unsafe {
@@ -784,6 +888,7 @@ impl App {
         });
     }
     fn disconnect(&mut self) {
+        self.debug_state("disconnect.request");
         if let Some(core) = self.core.take() {
             self.busy = true;
             self.reset();
@@ -859,6 +964,17 @@ impl App {
     pub fn poll(&mut self) -> bool {
         self.retire_menu();
         let mut change = self.countries.poll();
+        if self.debug_enabled && !self.journal.debug().enabled() {
+            self.debug_enabled = false;
+            let _ = self.journal.debug().stop();
+            self.remember();
+            self.notify(crate::diagnostics::WRITE_ERROR);
+            change = true;
+        }
+        if self.debug_enabled && self.debug_heartbeat.elapsed() >= Duration::from_secs(15) {
+            self.debug_state("heartbeat");
+            self.debug_heartbeat = Instant::now();
+        }
         let active = self.active().then_some(self.selected);
         let last = self.delay;
         change |= self.pings.poll(self.serial, active, &mut self.delay) && self.page == 1;
@@ -887,10 +1003,12 @@ impl App {
             match ev {
                 Event::Started(Ok(core)) => {
                     self.core = Some(core);
+                    self.debug_state("connect.ready");
                     self.at = Instant::now();
                     self.notice.clear()
                 }
                 Event::Stopped(Ok(())) => {
+                    self.debug_state("disconnect.done");
                     self.status_at = Instant::now();
                     self.notice.clear();
                 }
@@ -973,6 +1091,8 @@ impl App {
         if let Some(c) = self.core.take() {
             let _ = c.close();
         }
+        self.journal.debug().event(format_args!("app.exit"));
+        let _ = self.journal.debug().stop();
         unsafe {
             if !self.font.is_null() {
                 DeleteObject(self.font);
@@ -980,10 +1100,27 @@ impl App {
         }
     }
     fn dispatch(&mut self, a: Act) {
-        if self.resizing() && !matches!(a, Act::Min | Act::Close) {
+        if self.debug_enabled
+            && matches!(
+                a,
+                Act::Tab(_) | Act::Settings | Act::Routes | Act::Console | Act::Compact | Act::Main
+            )
+        {
+            self.journal.debug().event(format_args!(
+                "ui.request action={a:?} busy={} resizing={}",
+                self.busy,
+                self.resizing()
+            ));
+        }
+        if self.resizing() && !matches!(a, Act::Min | Act::Close | Act::Debug) {
             return;
         }
-        if self.busy && !matches!(a, Act::Min | Act::Theme | Act::Console) {
+        if self.busy
+            && !matches!(
+                a,
+                Act::Min | Act::Theme | Act::Console | Act::Debug | Act::LogsFolder
+            )
+        {
             self.notify("Дождитесь завершения операции");
             return;
         }
@@ -994,6 +1131,12 @@ impl App {
             self.choosing = false;
         }
         match a {
+            Act::Debug => self.toggle_debug(),
+            Act::LogsFolder => {
+                if let Err(e) = crate::diagnostics::open_folder(self.hwnd) {
+                    self.notify(e)
+                }
+            }
             Act::Routes => self.open_routes(),
             Act::Route(action) => self.route_action(action),
             Act::Settings | Act::UpdateDetails => {
@@ -1360,6 +1503,7 @@ impl App {
         let icon = match a {
             Act::Ping => Some(crate::chrome::Icon::Ping),
             Act::Refresh => Some(crate::chrome::Icon::Refresh),
+            Act::LogsFolder => Some(crate::chrome::Icon::Folder),
             Act::Import => Some(crate::chrome::Icon::Import),
             _ => None,
         };
@@ -2050,6 +2194,37 @@ fn speed(v: f32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_toggle_survives_restart_and_can_be_stopped_while_busy() {
+        let mut a = App::new();
+        assert!(!a.debug_enabled && !a.journal.debug().enabled());
+        a.action(Act::Debug);
+        assert!(a.debug_enabled && a.journal.debug().enabled());
+        a.action(Act::Tab(1));
+        a.debug_painted(true);
+        a.cleanup();
+        let mut b = App::new();
+        assert!(b.debug_enabled && b.journal.debug().enabled());
+        b.busy = true;
+        b.action(Act::Debug);
+        assert!(!b.debug_enabled && !b.journal.debug().enabled());
+        assert!(!App::new().debug_enabled);
+        let file = profiles::dir().join("Logs/Panel-debug.log");
+        let log = std::fs::read_to_string(&file).unwrap();
+        for expected in [
+            "ui.request action=Tab(1)",
+            "ui.navigate from=0 to=1",
+            "ui.paint page=1 ok=true",
+            "app.start",
+            "debug.off",
+            "log.stop",
+        ] {
+            assert!(log.contains(expected), "{expected} missing from {log}");
+        }
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_file(profiles::dir().join("preferences.dat")).unwrap();
+    }
 
     #[test]
     fn admin_preference_survives_mode_changes_and_can_be_disabled() {

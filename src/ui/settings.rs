@@ -43,7 +43,7 @@ impl App {
         let right = w - x;
         let width = right - x;
         let top = self.responsive(126., 136.);
-        let row = self.responsive(50., 58.);
+        let row = self.responsive(49., 56.);
         let indent = self.responsive(28., 32.);
         let label_x = x + indent;
         let label_w = width - indent;
@@ -100,6 +100,17 @@ impl App {
                 "Плавный изгиб меню и кнопок при наведении",
                 self.experimental,
             ),
+            (
+                Act::Debug,
+                Icon::Terminal,
+                "Режим отладки",
+                if self.debug_enabled {
+                    "Запись в Panel-debug.log"
+                } else {
+                    "Логи на этом ПК · Ctrl+Shift+D"
+                },
+                self.debug_enabled,
+            ),
         ]
         .into_iter()
         .enumerate()
@@ -108,11 +119,12 @@ impl App {
             let mid = y + row * 0.5;
             c.rounded(Rect(x, y, width, 1.), 0., c.line);
             let target = Rect(x, y, width, row);
+            let available = label_w - 49. - if act == Act::Debug { 128. } else { 0. };
             let t = self.flex(act);
             chrome::icon(c, icon, x + 9., mid, mix(icon_color, c.ink, t * 0.3));
             c.text(
                 title,
-                Rect(label_x, mid - 22., label_w - 49., 24.),
+                Rect(label_x, mid - 22., available, 24.),
                 size,
                 true,
                 c.ink,
@@ -120,7 +132,7 @@ impl App {
             );
             c.text(
                 detail,
-                Rect(label_x, mid + 1., label_w - 49., 21.),
+                Rect(label_x, mid + 1., available, 21.),
                 detail_size,
                 false,
                 c.muted,
@@ -144,16 +156,27 @@ impl App {
                 if enabled { c.bg } else { 0xffffffff },
             );
             self.hits.push((target, act));
+            if act == Act::Debug {
+                self.button(
+                    c,
+                    Rect(right - 173., mid - 16., 118., 32.),
+                    Act::LogsFolder,
+                    "Папка логов",
+                    true,
+                    false,
+                    12.5,
+                );
+            }
         }
 
-        let y = top + row * 4.;
+        let y = top + row * 5.;
         let end = h - 60.;
         c.rounded(Rect(x, y, width, 1.), 0., c.line);
         let title = format!("Panel {}", updates::VERSION);
-        chrome::icon(c, Icon::Version, x + 9., y + 36., icon_color);
+        chrome::icon(c, Icon::Version, x + 9., y + 28., icon_color);
         c.text(
             &title,
-            Rect(label_x, y + 14., label_w - 142., 24.),
+            Rect(label_x, y + 6., label_w - 142., 24.),
             size,
             true,
             c.ink,
@@ -163,7 +186,7 @@ impl App {
         if checking {
             c.text(
                 "Проверяем…",
-                Rect(right - 138., y + 12., 138., 34.),
+                Rect(right - 138., y + 11., 138., 34.),
                 detail_size,
                 false,
                 c.muted,
@@ -172,7 +195,7 @@ impl App {
         } else {
             self.button(
                 c,
-                Rect(right - 118., y + 12., 118., 34.),
+                Rect(right - 118., y + 11., 118., 34.),
                 Act::CheckUpdates,
                 "Проверить",
                 true,
@@ -197,16 +220,16 @@ impl App {
         };
         c.text(
             &status,
-            Rect(label_x, y + 37., label_w, 21.),
+            Rect(label_x, y + 28., label_w - 125., 21.),
             detail_size,
             false,
             c.muted,
             0,
         );
-        c.rounded(Rect(x, y + 76., width, 1.), 0., c.line);
+        c.rounded(Rect(x, y + 56., width, 1.), 0., c.line);
         if let Some(r) = &self.updates.available {
             for (i, line) in r.summary.iter().enumerate() {
-                let yy = y + 85. + i as f32 * 22.;
+                let yy = y + 60. + i as f32 * 19.;
                 c.stroke(&[(x, yy + 11.), (x + 6., yy + 11.)], 1.4, c.muted);
                 c.text(
                     line,
@@ -219,7 +242,7 @@ impl App {
             }
             self.button(
                 c,
-                Rect(x, end - 52., 128., 36.),
+                Rect(x, end - 45., 128., 36.),
                 Act::Download,
                 "Скачать",
                 true,
@@ -228,7 +251,7 @@ impl App {
             );
             self.button(
                 c,
-                Rect(x + 137., end - 52., 140., 36.),
+                Rect(x + 137., end - 45., 140., 36.),
                 Act::Changes,
                 "Что нового",
                 true,
@@ -236,10 +259,10 @@ impl App {
                 13.,
             );
         } else {
-            chrome::icon(c, Icon::History, x + 9., y + 117., icon_color);
+            chrome::icon(c, Icon::History, x + 9., y + 86., icon_color);
             c.text(
                 "Обновления из GitHub Releases",
-                Rect(label_x, y + 93., label_w, 24.),
+                Rect(label_x, y + 64., label_w, 24.),
                 size,
                 true,
                 c.ink,
@@ -247,7 +270,7 @@ impl App {
             );
             c.text(
                 "Вы сами решаете, когда скачать и установить их.",
-                Rect(label_x, y + 118., label_w, 23.),
+                Rect(label_x, y + 87., label_w, 23.),
                 detail_size,
                 false,
                 c.muted,
@@ -257,8 +280,8 @@ impl App {
                 c,
                 Rect(
                     self.responsive(x, right - 169.),
-                    end - 52.
-                        + (y + 98. - (end - 52.))
+                    end - 45.
+                        + (y + 68. - (end - 45.))
                             * ((self.expansion() - 0.72) / 0.28).clamp(0., 1.),
                     169.,
                     36.,

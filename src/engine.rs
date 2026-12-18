@@ -381,15 +381,27 @@ impl Controller {
         let reachable = |address: &str| {
             let url = format!("https://{address}/");
             let encoded: String = url::form_urlencoded::byte_serialize(url.as_bytes()).collect();
-            self.check("tunnel", &encoded).is_some()
+            let started = Instant::now();
+            let delay = self.check("tunnel", &encoded);
+            journal.debug().event(format_args!(
+                "tun.probe endpoint={address} latency_ms={delay:?} elapsed_ms={}",
+                started.elapsed().as_millis()
+            ));
+            delay.is_some()
         };
         let ipv6_ok = thread::scope(|scope| {
             let google = scope.spawn(|| reachable("[2001:4860:4860::8888]"));
             let cloudflare = reachable("[2606:4700:4700::1111]");
             google.join().unwrap_or(true) || cloudflare
         });
-        if !ipv6_ok && (reachable("1.1.1.1") || reachable("8.8.8.8")) && self.use_ipv4() {
-            journal.ipv4_fallback();
+        if !ipv6_ok && (reachable("1.1.1.1") || reachable("8.8.8.8")) {
+            if self.use_ipv4() {
+                journal.ipv4_fallback();
+            } else {
+                journal
+                    .debug()
+                    .event(format_args!("tun.ipv4_fallback switch_failed"));
+            }
         }
     }
     fn check(&self, tag: &str, url: &str) -> Option<u64> {
@@ -545,9 +557,20 @@ impl Core {
             return Err("Для TUN откройте приложение от имени администратора");
         }
         let full_tun = mode == Mode::Tun && routes.selected.is_empty();
+        let started = Instant::now();
+        journal.debug().event(format_args!(
+            "s={serial} core.start mode={mode:?} full_tun={full_tun} admin={}",
+            admin()
+        ));
         let mut core = Self::launch(exe, Some((journal.clone(), serial)), |port, ctrl, key| {
             let mut cfg = config(&profile["out"], mode, port, ctrl, key);
-            prepare_endpoint(&mut cfg)?;
+            let endpoint = prepare_endpoint(&mut cfg);
+            journal.debug().event(format_args!(
+                "s={serial} endpoint.ready={} elapsed_ms={}",
+                endpoint.is_ok(),
+                started.elapsed().as_millis()
+            ));
+            endpoint?;
             routes.apply(&mut cfg);
             if full_tun {
                 full_tun_guard(&mut cfg);
@@ -557,6 +580,10 @@ impl Core {
             }
             Ok(cfg)
         })?;
+        journal.debug().event(format_args!(
+            "s={serial} core.ready elapsed_ms={}",
+            started.elapsed().as_millis()
+        ));
         if mode == Mode::Proxy {
             enable_proxy(core.port)?;
             core.proxy = true;
@@ -566,6 +593,7 @@ impl Core {
         thread::spawn(move || traffic(stats.port, stats.token, serial, tx2));
         if full_tun {
             let controller = core.controller();
+            let journal = journal.clone();
             thread::spawn(move || controller.check_families(journal));
         }
         if let Some(hwnd) = latency_window {
@@ -573,6 +601,9 @@ impl Core {
             let port = core.port;
             thread::spawn(move || {
                 let latency = controller.delay();
+                journal.debug().event(format_args!(
+                    "s={serial} probe.gstatic latency_ms={latency:?}"
+                ));
                 if tx.send(Sample::Latency(serial, latency)).is_ok() {
                     crate::wake_window(hwnd);
                     if let Some(probe) = locate.filter(|_| latency.is_some()) {
@@ -631,12 +662,18 @@ impl Core {
                 Stdio::null()
             })
             .spawn();
-        let Ok(child) = spawn else {
+        let child = spawn.map_err(|e| {
+            if let Some((journal, serial)) = &log {
+                journal.debug().event(format_args!(
+                    "s={serial} core.spawn_failed os_error={:?}",
+                    e.raw_os_error()
+                ));
+            }
             unsafe {
                 CloseHandle(job);
             }
-            return Err(FAIL);
-        };
+            FAIL
+        })?;
         let mut core = Self {
             child,
             job,
@@ -648,6 +685,12 @@ impl Core {
             proxy: false,
         };
         if unsafe { AssignProcessToJobObject(job, core.child.as_raw_handle()) } == 0 {
+            let err = unsafe { GetLastError() };
+            if let Some((journal, serial)) = &log {
+                journal
+                    .debug()
+                    .event(format_args!("s={serial} core.job_failed os_error={err}"));
+            }
             return Err(FAIL);
         }
         if let Some((journal, serial)) = log {
@@ -824,6 +867,7 @@ mod tests {
         let (primary, backup, client) = (bind(), bind(), bind());
         let addr = bind().local_addr().unwrap();
         let log = Journal::default();
+        log.debug().start().unwrap();
         let exe = PathBuf::from(std::env::var_os("PANEL_TEST_CORE").unwrap());
         let core=Core::launch(exe,Some((log.clone(),1)),|port,ctrl,key|{
             let mut cfg=config(&json!({"type":"direct","tag":"tunnel"}),Mode::Tun,port,ctrl,key);
@@ -898,6 +942,17 @@ mod tests {
                     .iter()
                     .any(|r| r.host == "e.example" && !r.error && r.status == "Адрес получен")
                 {
+                    log.debug().stop().unwrap();
+                    let file = crate::profiles::dir().join("Logs/Panel-debug.log");
+                    let trace = std::fs::read_to_string(&file).unwrap();
+                    std::fs::remove_file(file).unwrap();
+                    let (_, retry) = trace.split_once("reason=timeout").expect("missing timeout");
+                    let (_, answer) = retry
+                        .split_once("dns.route=backup")
+                        .expect("missing backup");
+                    assert!(trace.contains("dns.route=primary"));
+                    assert!(answer.contains("dns.answer kind=A target=host#"));
+                    assert!(!trace.contains(".example"));
                     return;
                 }
             }

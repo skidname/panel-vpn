@@ -19,7 +19,7 @@ struct DnsFault {
     at: Instant,
 }
 
-fn question_type(text: &str) -> Option<&'static str> {
+pub(crate) fn question_type(text: &str) -> Option<&'static str> {
     [
         "A", "AAAA", "HTTPS", "SVCB", "PTR", "TXT", "SRV", "MX", "CNAME", "NS", "SOA",
     ]
@@ -56,7 +56,7 @@ struct History {
 }
 
 #[derive(Default, Clone)]
-pub struct Journal(Arc<Mutex<History>>);
+pub struct Journal(Arc<Mutex<History>>, crate::diagnostics::DebugLog);
 
 fn clock() -> String {
     let mut t = unsafe { std::mem::zeroed() };
@@ -110,7 +110,7 @@ fn strip_color(line: &str) -> String {
 }
 
 // Render known causes instead of forwarding arbitrary, possibly sensitive core diagnostics.
-fn cause(message: &str) -> (&'static str, &'static str) {
+pub(crate) fn cause(message: &str) -> (&'static str, &'static str) {
     let m = message.to_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| m.contains(w));
     if has(&[
@@ -312,6 +312,9 @@ impl History {
 }
 
 impl Journal {
+    pub fn debug(&self) -> &crate::diagnostics::DebugLog {
+        &self.1
+    }
     pub fn snapshot(&self, revision: &mut u64) -> Option<Vec<Entry>> {
         let log = self.0.lock().unwrap();
         if *revision == log.revision {
@@ -326,6 +329,7 @@ impl Journal {
         log.revision += 1;
     }
     pub fn error(&self, message: &'static str) {
+        self.debug().event(format_args!("panel.error {message}"));
         let mut log = self.0.lock().unwrap();
         let row = log.add(None, "Panel".into(), None, "Panel");
         row.error = true;
@@ -333,6 +337,8 @@ impl Journal {
         row.detail = message;
     }
     pub fn ipv4_fallback(&self) {
+        self.debug()
+            .event(format_args!("tun.ipv4_fallback enabled=true"));
         let mut log = self.0.lock().unwrap();
         let row = log.add(None, "Panel".into(), None, "TUN");
         row.family = "IPv4";
@@ -360,19 +366,21 @@ impl Journal {
         }
     }
     fn line(&self, serial: u64, line: &str) {
-        if ![
-            "connection to ",
-            "sniffed",
-            "download finished",
-            "dns: exchanged ",
-            "dns: cached ",
-            "ERROR",
-            "FATAL",
-            "WARN",
-            "PANIC",
-        ]
-        .iter()
-        .any(|token| line.contains(token))
+        let trace = self.debug();
+        if !(trace.enabled() && line.contains("dns: "))
+            && ![
+                "connection to ",
+                "sniffed",
+                "download finished",
+                "dns: exchanged ",
+                "dns: cached ",
+                "ERROR",
+                "FATAL",
+                "WARN",
+                "PANIC",
+            ]
+            .iter()
+            .any(|token| line.contains(token))
         {
             return;
         }
@@ -392,6 +400,8 @@ impl Journal {
             } else {
                 (None, rest)
             };
+        let id = key.map(|(_, id)| id);
+        trace.core(serial, id, msg, level);
         if !error && !level.starts_with("WARN") {
             if let Some(answer) = msg
                 .strip_prefix("dns: exchanged ")
@@ -402,6 +412,13 @@ impl Journal {
                     (key, words.next().and_then(question_type), words.next())
                 {
                     if matches!(kind, "A" | "AAAA") && name.ends_with('.') {
+                        if trace.enabled() {
+                            trace.event(format_args!(
+                                "s={serial} id={} dns.answer kind={kind} target={}",
+                                id.unwrap_or(0),
+                                trace.endpoint(name)
+                            ));
+                        }
                         self.0
                             .lock()
                             .unwrap()
@@ -423,6 +440,18 @@ impl Journal {
                 } else {
                     "TCP"
                 };
+                if trace.enabled() {
+                    let direction = if msg.starts_with("inbound/") {
+                        "inbound"
+                    } else if msg.starts_with("outbound/direct[") {
+                        "direct"
+                    } else if msg.contains("[tunnel]") {
+                        "tunnel"
+                    } else {
+                        "outbound"
+                    };
+                    trace.event(format_args!("s={serial} id={} connection={direction} network={network} port={port} target={}",id.unwrap_or(0),trace.endpoint(&name)));
+                }
                 let mut log = self.0.lock().unwrap();
                 if msg.starts_with("outbound/") && log.find(key).is_some() {
                     return;
@@ -435,6 +464,22 @@ impl Journal {
                 else {
                     return;
                 };
+                if trace.enabled() {
+                    let protocol = if msg.contains("protocol: quic") {
+                        "quic"
+                    } else if msg.contains("protocol: tls") {
+                        "tls"
+                    } else if msg.contains("protocol: http") {
+                        "http"
+                    } else {
+                        "other"
+                    };
+                    trace.event(format_args!(
+                        "s={serial} id={} sniff={protocol} target={}",
+                        id.unwrap_or(0),
+                        trace.endpoint(&domain)
+                    ));
+                }
                 let mut log = self.0.lock().unwrap();
                 if let Some(row) = log.find(key) {
                     if row.host.parse::<IpAddr>().is_ok() {
@@ -443,6 +488,10 @@ impl Journal {
                     }
                 }
             } else if msg.contains("connection download finished") {
+                trace.event(format_args!(
+                    "s={serial} id={} connection.finished",
+                    id.unwrap_or(0)
+                ));
                 let mut log = self.0.lock().unwrap();
                 if let Some(row) = log.find(key).filter(|r| !r.error) {
                     row.status = "Завершено";

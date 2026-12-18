@@ -2,6 +2,7 @@
 mod chrome;
 mod console;
 mod country;
+mod diagnostics;
 mod earth;
 mod engine;
 mod journal;
@@ -144,6 +145,7 @@ unsafe fn render(a: &mut App, dc: HDC, area: RECT) {
         a.buffer = BackBuffer::new(dc, size);
     }
     let Some(mem) = a.buffer.as_ref().map(|b| b.dc) else {
+        a.debug_painted(false);
         return;
     };
     {
@@ -165,7 +167,7 @@ unsafe fn render(a: &mut App, dc: HDC, area: RECT) {
         }
     }
     transition::compose(a);
-    BitBlt(
+    let presented = BitBlt(
         dc,
         area.left,
         area.top,
@@ -176,6 +178,7 @@ unsafe fn render(a: &mut App, dc: HDC, area: RECT) {
         area.top,
         SRCCOPY,
     );
+    a.debug_painted(presented != 0);
     // The EDIT paints independently. Reveal it only after its parent surface
     // and the search field background have been copied to the real window.
     a.reveal_edit();
@@ -718,6 +721,9 @@ unsafe fn run() {
         return;
     }
     let mut a = App::new();
+    if arg.as_deref() == Some(std::ffi::OsStr::new("--debug")) {
+        a.enable_debug();
+    }
     if a.always_admin && !engine::admin() && !handoff {
         let next = if reconnect {
             w!("--restart-connected")
@@ -726,6 +732,7 @@ unsafe fn run() {
         };
         match elevate(null_mut(), next) {
             Ok(()) => {
+                a.cleanup();
                 ReleaseMutex(singleton);
                 CloseHandle(singleton);
                 return;
@@ -811,6 +818,7 @@ unsafe fn run() {
     SetWindowSubclass(a.edit, Some(edit_proc), 1, 0);
     fit(&mut a);
     a.update_edit();
+    a.debug_state("window.ready");
     let round = 2i32;
     DwmSetWindowAttribute(hwnd, 33, (&round as *const i32).cast(), 4);
     let border: u32 = 0xfffffffe;
@@ -857,6 +865,7 @@ unsafe fn run() {
                     return false;
                 }
                 let action = match key {
+                    0x44 if ctrl && GetKeyState(VK_SHIFT as i32) < 0 => Act::Debug,
                     0x4c if ctrl => Act::Console,
                     0x52 if ctrl => Act::Routes,
                     0xbc if ctrl => Act::Settings,
