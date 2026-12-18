@@ -1,11 +1,15 @@
 #![windows_subsystem = "windows"]
+mod console;
+mod country;
 mod earth;
 mod engine;
+mod journal;
 mod paint;
 mod profiles;
 mod typeface;
 mod ui;
 use paint::Canvas;
+use std::result::Result::Ok;
 use std::{
     cell::RefCell,
     mem::{size_of, zeroed},
@@ -17,12 +21,25 @@ use windows_sys::{
     Win32::{
         Foundation::*,
         Graphics::{Dwm::*, Gdi::*, GdiPlus::*},
-        System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
-        UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+        System::{Com::*, LibraryLoader::GetModuleHandleW, Threading::*},
+        UI::{
+            HiDpi::*,
+            Input::KeyboardAndMouse::*,
+            Shell::{DefSubclassProc, SetWindowSubclass, ShellExecuteW},
+            WindowsAndMessaging::*,
+        },
     },
 };
 thread_local! {static STATE:RefCell<Option<App>>=const{RefCell::new(None)};}
 const CLASS: windows_sys::core::PCWSTR = w!("LocalPanel.SingleWindow.v1");
+const WM_ENGINE_EVENT: u32 = WM_APP + 1;
+fn wake_window(hwnd: usize) {
+    if hwnd != 0 {
+        unsafe {
+            PostMessageW(hwnd as HWND, WM_ENGINE_EVENT, 0, 0);
+        }
+    }
+}
 unsafe fn work_area() -> RECT {
     let mut rect: RECT = zeroed();
     SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut rect as *mut RECT).cast(), 0);
@@ -58,35 +75,216 @@ unsafe fn fit(a: &mut App) {
         SWP_NOZORDER | SWP_NOACTIVATE,
     );
 }
-unsafe fn render(a: &mut App, dc: HDC) {
-    let (w, h) = a.size();
-    let (w, h) = ((w * a.scale).round() as i32, (h * a.scale).round() as i32);
-    let mem = CreateCompatibleDC(dc);
-    let bmp = CreateCompatibleBitmap(dc, w, h);
-    if bmp.is_null() || mem.is_null() {
-        if !mem.is_null() {
-            DeleteDC(mem);
+struct BackBuffer {
+    dc: HDC,
+    bitmap: HBITMAP,
+    old: HGDIOBJ,
+    size: (i32, i32),
+}
+impl BackBuffer {
+    unsafe fn new(target: HDC, size: (i32, i32)) -> Option<Self> {
+        let dc = CreateCompatibleDC(target);
+        if dc.is_null() {
+            return None;
         }
-        if !bmp.is_null() {
-            DeleteObject(bmp);
+        let bitmap = CreateCompatibleBitmap(target, size.0, size.1);
+        if bitmap.is_null() {
+            DeleteDC(dc);
+            return None;
         }
-        return;
+        let old = SelectObject(dc, bitmap);
+        Some(Self {
+            dc,
+            bitmap,
+            old,
+            size,
+        })
     }
-    let old = SelectObject(mem, bmp);
+}
+impl Drop for BackBuffer {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            DeleteObject(self.bitmap);
+            DeleteDC(self.dc);
+        }
+    }
+}
+
+unsafe fn render(a: &mut App, dc: HDC, area: RECT) {
+    let (w, h) = a.size();
+    let size = ((w * a.scale).round() as i32, (h * a.scale).round() as i32);
+    if a.buffer.as_ref().is_none_or(|b| b.size != size) {
+        a.buffer = BackBuffer::new(dc, size);
+    }
+    let Some(mem) = a.buffer.as_ref().map(|b| b.dc) else {
+        return;
+    };
     {
         let c = Canvas::new(mem, a.dark, a.scale);
-        a.draw(&c);
+        if !a.hits.is_empty() && area.bottom <= (70. * a.scale).ceil() as i32 {
+            c.rounded(paint::Rect(-1., -1., w + 2., 73.), 0., c.bg);
+            a.header(&c, false);
+        } else {
+            a.draw(&c);
+        }
     }
-    BitBlt(dc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
-    SelectObject(mem, old);
-    DeleteObject(bmp);
-    DeleteDC(mem);
+    BitBlt(
+        dc,
+        area.left,
+        area.top,
+        area.right - area.left,
+        area.bottom - area.top,
+        mem,
+        area.left,
+        area.top,
+        SRCCOPY,
+    );
+}
+
+// A waitable timer wakes the message loop only during transitions. Input and
+// window messages can still interrupt the wait between animation frames.
+struct Frames {
+    timer: HANDLE,
+    running: bool,
+}
+impl Frames {
+    unsafe fn new() -> Self {
+        let timer = CreateWaitableTimerExW(
+            null(),
+            null(),
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+            TIMER_ALL_ACCESS,
+        );
+        Self {
+            timer,
+            running: false,
+        }
+    }
+    unsafe fn next_message(&mut self, hwnd: HWND, msg: &mut MSG) -> bool {
+        loop {
+            let animate = STATE.with(|s| s.borrow().as_ref().is_some_and(App::animating))
+                && IsIconic(hwnd) == 0;
+            if !animate && !self.running {
+                return GetMessageW(msg, null_mut(), 0, 0) > 0;
+            }
+            if !self.running {
+                if !self.timer.is_null()
+                    && SetWaitableTimer(self.timer, &-80000, 8, None, null(), 0) == 0
+                {
+                    CloseHandle(self.timer);
+                    self.timer = null_mut();
+                }
+                self.running = true;
+            }
+            let count = u32::from(!self.timer.is_null());
+            if PeekMessageW(msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                return msg.message != WM_QUIT;
+            }
+            let wake = MsgWaitForMultipleObjectsEx(
+                count,
+                &self.timer,
+                if count == 0 { 10 } else { 40 },
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE,
+            );
+            if wake == WAIT_OBJECT_0 + count {
+                continue;
+            }
+            // Paint the final position, even if the last tick overshot the duration.
+            let (done, header) = STATE.with(|s| {
+                let state = s.borrow();
+                let a = state.as_ref().unwrap();
+                let header = a.header_only().then_some(RECT {
+                    left: 0,
+                    top: 0,
+                    right: (a.size().0 * a.scale).ceil() as i32,
+                    bottom: (70. * a.scale).ceil() as i32,
+                });
+                (!a.animating(), header)
+            });
+            let hidden = IsIconic(hwnd) != 0;
+            if done || hidden {
+                if count != 0 {
+                    CancelWaitableTimer(self.timer);
+                }
+                self.running = false;
+            }
+            if !hidden {
+                InvalidateRect(hwnd, header.as_ref().map_or(null(), std::ptr::from_ref), 0);
+                UpdateWindow(hwnd);
+            }
+        }
+    }
+}
+impl Drop for Frames {
+    fn drop(&mut self) {
+        if !self.timer.is_null() {
+            unsafe {
+                CloseHandle(self.timer);
+            }
+        }
+    }
 }
 fn pt(l: LPARAM, s: f32) -> (f32, f32) {
     ((l as i16) as f32 / s, ((l >> 16) as i16) as f32 / s)
 }
 unsafe fn redraw(hwnd: HWND) {
     InvalidateRect(hwnd, null(), 0);
+}
+// Windows uses the system gray for a native cue even on our dark edit background.
+unsafe extern "system" fn edit_proc(
+    hwnd: HWND,
+    m: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    if matches!(m, WM_PAINT | WM_PRINTCLIENT) && GetWindowTextLengthW(hwnd) == 0 {
+        let dark_search = STATE
+            .with(|s| {
+                let state = s.try_borrow().ok()?;
+                let a = state.as_ref()?;
+                (a.edit == hwnd && a.page == 1 && a.dark).then_some((
+                    a.brush,
+                    a.font,
+                    ui::search_hint(a.small),
+                ))
+            })
+            .or_else(|| console::dark_hint(hwnd));
+        if let Some((brush, font, hint)) = dark_search {
+            let mut ps = zeroed();
+            let dc = if m == WM_PAINT {
+                BeginPaint(hwnd, &mut ps)
+            } else {
+                wp as HDC
+            };
+            if !dc.is_null() {
+                let mut rect = zeroed();
+                GetClientRect(hwnd, &mut rect);
+                FillRect(dc, &rect, brush);
+                let save = SaveDC(dc);
+                SelectObject(dc, font);
+                SetBkMode(dc, TRANSPARENT as i32);
+                SetTextColor(dc, 0xaaaaaa);
+                rect.left += 2;
+                DrawTextW(
+                    dc,
+                    hint,
+                    -1,
+                    &mut rect,
+                    DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                );
+                RestoreDC(dc, save);
+            }
+            if m == WM_PAINT {
+                EndPaint(hwnd, &ps);
+            }
+            return 0;
+        }
+    }
+    DefSubclassProc(hwnd, m, wp, lp)
 }
 unsafe extern "system" fn wnd(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if m == WM_ERASEBKGND {
@@ -104,19 +302,11 @@ unsafe extern "system" fn wnd(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 let mut ps: PAINTSTRUCT = zeroed();
                 let dc = BeginPaint(hwnd, &mut ps);
                 if !dc.is_null() {
-                    render(a, dc);
+                    render(a, dc, ps.rcPaint);
                 }
                 EndPaint(hwnd, &ps);
             }
-            WM_TIMER if wp == 3 => {
-                if IsIconic(hwnd) != 0 || !a.animating() {
-                    KillTimer(hwnd, 3);
-                }
-                if IsIconic(hwnd) == 0 {
-                    redraw(hwnd)
-                }
-            }
-            WM_TIMER => {
+            WM_TIMER | WM_ENGINE_EVENT => {
                 let changed = a.poll();
                 if IsIconic(hwnd) == 0 && (changed || wp == 2 && a.ticking()) {
                     redraw(hwnd)
@@ -212,19 +402,64 @@ unsafe extern "system" fn wnd(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRE
     });
     res.unwrap_or_else(|| DefWindowProcW(hwnd, m, wp, lp))
 }
-unsafe fn run() {
-    let singleton = CreateMutexW(null(), 0, w!("Local\\LocalPanelSingle_3bc19c20"));
-    if singleton.is_null() {
-        return;
+fn elevate(hwnd: HWND, connect: bool) -> profiles::R<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let exe = std::env::current_exe().map_err(|_| "Не найден путь к Panel")?;
+    let path: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
+    let arg = if connect {
+        w!("--resume-tun")
+    } else {
+        w!("--elevated")
+    };
+    unsafe {
+        let result = ShellExecuteW(hwnd, w!("runas"), path.as_ptr(), arg, null(), SW_SHOWNORMAL);
+        if result as isize > 32 {
+            Ok(())
+        } else if GetLastError() == ERROR_CANCELLED {
+            Err("Запуск от имени администратора отменён")
+        } else {
+            Err("Не удалось получить права администратора")
+        }
     }
-    if GetLastError() == ERROR_ALREADY_EXISTS {
+}
+unsafe fn run() {
+    let arg = std::env::args_os().nth(1);
+    let resume = arg.as_deref() == Some(std::ffi::OsStr::new("--resume-tun"));
+    let handoff = resume || arg.as_deref() == Some(std::ffi::OsStr::new("--elevated"));
+    // Only the elevated successor waits for the previous window to finish cleanup.
+    let singleton = CreateMutexW(null(), 1, w!("Local\\LocalPanelSingle_3bc19c20"));
+    if singleton.is_null()
+        || (GetLastError() == ERROR_ALREADY_EXISTS
+            && !(handoff
+                && engine::admin()
+                && matches!(
+                    WaitForSingleObject(singleton, 5000),
+                    WAIT_OBJECT_0 | WAIT_ABANDONED
+                )))
+    {
         let h = FindWindowW(CLASS, null());
         if !h.is_null() {
             ShowWindow(h, SW_RESTORE);
             SetForegroundWindow(h);
         }
-        CloseHandle(singleton);
+        if !singleton.is_null() {
+            CloseHandle(singleton);
+        }
         return;
+    }
+    let mut a = App::new();
+    if a.always_admin && !engine::admin() && !handoff {
+        match elevate(null_mut(), false) {
+            Ok(()) => {
+                ReleaseMutex(singleton);
+                CloseHandle(singleton);
+                return;
+            }
+            Err(e) => {
+                a.record_error(e);
+                a.notify(e)
+            }
+        }
     }
     let module = GetModuleHandleW(null());
     let wc = WNDCLASSW {
@@ -236,8 +471,8 @@ unsafe fn run() {
         ..zeroed()
     };
     RegisterClassW(&wc);
-    let mut a = App::new();
     if let Err(e) = engine::restore() {
+        a.record_error(e);
         a.notify(e)
     }
     let hwnd = CreateWindowExW(
@@ -255,6 +490,7 @@ unsafe fn run() {
         null(),
     );
     if hwnd.is_null() {
+        ReleaseMutex(singleton);
         CloseHandle(singleton);
         return;
     }
@@ -281,6 +517,7 @@ unsafe fn run() {
         0,
     );
     a.motion = enabled != 0;
+    a.flags = paint::Flags::load();
     a.edit = CreateWindowExW(
         0,
         w!("EDIT"),
@@ -295,26 +532,38 @@ unsafe fn run() {
         module,
         null(),
     );
+    SetWindowSubclass(a.edit, Some(edit_proc), 1, 0);
     fit(&mut a);
     a.update_edit();
     let round = 2i32;
     DwmSetWindowAttribute(hwnd, 33, (&round as *const i32).cast(), 4);
     let border: u32 = 0xfffffffe;
     DwmSetWindowAttribute(hwnd, 34, (&border as *const u32).cast(), 4);
+    if resume && engine::admin() {
+        a.resume_tun();
+    }
     STATE.with(|s| *s.borrow_mut() = Some(a));
     ShowWindow(hwnd, SW_SHOWNORMAL);
     UpdateWindow(hwnd);
     SetTimer(hwnd, 1, 250, None);
     SetTimer(hwnd, 2, 1000, None);
     let mut msg: MSG = zeroed();
-    while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+    let mut frames = Frames::new();
+    while frames.next_message(hwnd, &mut msg) {
+        if msg.message == WM_KEYDOWN && console::key(&msg) {
+            continue;
+        }
         if msg.message == WM_KEYDOWN {
             let key = msg.wParam as u16;
             let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
             let handled = STATE.with(|s| {
                 let mut v = s.borrow_mut();
                 let a = v.as_mut().unwrap();
+                if msg.hwnd != hwnd && msg.hwnd != a.edit {
+                    return false;
+                }
                 let action = match key {
+                    0x4c if ctrl => Act::Console,
                     VK_ESCAPE if a.choosing => Act::Dismiss,
                     VK_ESCAPE if a.page != 0 => Act::Cancel,
                     VK_ESCAPE => Act::Min,
@@ -345,11 +594,13 @@ unsafe fn run() {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    console::close();
     STATE.with(|s| {
         if let Some(mut app) = s.borrow_mut().take() {
             app.cleanup()
         }
     });
+    ReleaseMutex(singleton);
     CloseHandle(singleton);
 }
 fn main() {
@@ -363,7 +614,11 @@ fn main() {
             ..zeroed()
         };
         if GdiplusStartup(&mut token, &input, null_mut()) == 0 {
+            let com = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
             run();
+            if com >= 0 {
+                CoUninitialize();
+            }
             GdiplusShutdown(token);
         }
     }

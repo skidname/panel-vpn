@@ -50,6 +50,8 @@ try {
     Copy-Item -LiteralPath '.\README.md' -Destination $Stage
     Copy-Item -LiteralPath $GPL -Destination (Join-Path $Licenses 'GPL-3.0.txt')
     Copy-Item -LiteralPath '.\fonts\LICENSE.txt' -Destination (Join-Path $Licenses 'Inter.txt')
+    Copy-Item -LiteralPath '.\assets\circle-flags-LICENSE.md' -Destination (Join-Path $Licenses 'circle-flags.txt')
+    [IO.File]::WriteAllText((Join-Path $Licenses 'DB-IP.txt'), "IP Geolocation by DB-IP (https://db-ip.com)`r`nIP to Country Lite, converted to binary format by utopia-geo`r`nhttps://db-ip.com/db/download/ip-to-country-lite`r`nCC BY 4.0 https://creativecommons.org/licenses/by/4.0/")
     $Notices = [Text.StringBuilder]::new()
     foreach ($Package in ($Project.packages | Where-Object source | Sort-Object name)) {
         $Dir = Split-Path -LiteralPath $Package.manifest_path

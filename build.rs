@@ -85,16 +85,22 @@ fn main() {
     images.push(&group);
     let version = version_info();
     images.push(&version);
-    let icons = 40;
+    // Common Controls v6 enables native edit cue banners, even while the field is focused.
+    images.push(include_bytes!("panel.manifest"));
+    println!("cargo:rerun-if-changed=panel.manifest");
+    let icons = 48;
     let groups = icons + 16 + count * 8;
     let versions = groups + 24;
-    let langs = versions + 24;
+    let manifests = versions + 24;
+    let langs = manifests + 24;
     let entries = langs + 24 * images.len();
     let mut data = vec![0; entries + 16 * images.len()];
-    data[14] = 3;
+    data[14] = 4;
     branch(&mut data, 16, 3, icons);
     branch(&mut data, 24, 14, groups);
     branch(&mut data, 32, 16, versions);
+    branch(&mut data, 40, 24, manifests);
+    data[manifests + 14] = 1;
     data[versions + 14] = 1;
     data[icons + 14] = count as u8;
     data[groups + 14] = 1;
@@ -106,8 +112,10 @@ fn main() {
             branch(&mut data, icons + 16 + 8 * i, i + 1, lang)
         } else if i == count {
             branch(&mut data, groups + 16, 101, lang)
-        } else {
+        } else if i == count + 1 {
             branch(&mut data, versions + 16, 1, lang)
+        } else {
+            branch(&mut data, manifests + 16, 1, lang)
         }
         data[lang + 14] = 1;
         put(&mut data, lang + 20, entry);

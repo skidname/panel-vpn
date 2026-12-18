@@ -108,6 +108,9 @@ struct Cache {
     bytes: usize,
 }
 thread_local! {static GLYPHS:RefCell<Cache>=RefCell::new(Cache::default());}
+pub fn clear_cache() {
+    GLYPHS.with(|cache| *cache.borrow_mut() = Cache::default());
+}
 pub fn with_mask(text: &str, index: usize, px: f32, max: f32, draw: impl FnOnce(&Mask)) {
     GLYPHS.with(|cache| {
         let mut c = cache.borrow_mut();

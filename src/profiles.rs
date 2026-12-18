@@ -273,59 +273,6 @@ fn name(s: &str) -> String {
         .trim()
         .to_string()
 }
-pub fn code(n: &str) -> String {
-    let flag: String = n
-        .chars()
-        .filter(|c| ('\u{1f1e6}'..='\u{1f1ff}').contains(c))
-        .take(2)
-        .map(|c| char::from_u32(c as u32 - 0x1f1e6 + 65).unwrap())
-        .collect();
-    if flag.len() == 2 {
-        return flag;
-    }
-    let lower = n.to_lowercase();
-    for (key, id) in [
-        ("нидер", "NL"),
-        ("nether", "NL"),
-        ("голланд", "NL"),
-        ("amster", "NL"),
-        ("герман", "DE"),
-        ("german", "DE"),
-        ("frankfurt", "DE"),
-        ("финля", "FI"),
-        ("finland", "FI"),
-        ("helsin", "FI"),
-        ("польш", "PL"),
-        ("poland", "PL"),
-        ("япони", "JP"),
-        ("japan", "JP"),
-        ("америк", "US"),
-        ("сша", "US"),
-        ("united states", "US"),
-        ("швеци", "SE"),
-        ("sweden", "SE"),
-        ("франци", "FR"),
-        ("france", "FR"),
-        ("росси", "RU"),
-        ("russia", "RU"),
-        ("англи", "GB"),
-        ("london", "GB"),
-        ("турци", "TR"),
-        ("turkey", "TR"),
-        ("казах", "KZ"),
-        ("эстон", "EE"),
-        ("латви", "LV"),
-        ("швейцар", "CH"),
-    ] {
-        if lower.contains(key) {
-            return id.into();
-        }
-    }
-    let first = lower
-        .split(|c: char| !c.is_ascii_alphabetic())
-        .find(|s| s.len() == 2);
-    first.unwrap_or("").to_ascii_uppercase()
-}
 pub fn label(v: &Value) -> String {
     let text = v["label"].as_str().unwrap_or("Сервер");
     let s = text
@@ -489,7 +436,11 @@ fn parse_uri(s: &str, i: usize) -> Option<Value> {
         }
         out["tls"] = tls;
     }
-    Some(profile(i, &pct(u.fragment().unwrap_or("")), out))
+    let mut entry = profile(i, &pct(u.fragment().unwrap_or("")), out);
+    if let Some(country) = p.get("country_code").or_else(|| p.get("country")) {
+        entry["country"] = json!(name(country));
+    }
+    Some(entry)
 }
 fn json_profile(v: &Value, i: usize) -> Option<Value> {
     let kind = v["type"].as_str()?;
@@ -581,7 +532,11 @@ fn json_profile(v: &Value, i: usize) -> Option<Value> {
             out["transport"] = t;
         }
     }
-    Some(profile(i, v["tag"].as_str().unwrap_or(""), out))
+    let mut entry = profile(i, v["tag"].as_str().unwrap_or(""), out);
+    if let Some(country) = v["country_code"].as_str().or_else(|| v["country"].as_str()) {
+        entry["country"] = json!(name(country));
+    }
+    Some(entry)
 }
 fn parse_json(raw: &str) -> R<(Vec<Value>, usize)> {
     let parsed: Value = serde_json::from_str(raw).map_err(|_| PARSE)?;
@@ -689,6 +644,21 @@ mod tests {
         }
         let local = r"D:\Мои файлы\Профили";
         assert_eq!(storage_path(local), Some(PathBuf::from(local)));
+    }
+    #[test]
+    fn country_metadata_stays_out_of_core_config() {
+        let link = "vless://test@8.8.8.8:443?country_code=de#socket";
+        let json = r#"{"type":"vless","tag":"socket","server":"8.8.8.8","server_port":443,"country":"de","uuid":"test"}"#;
+        for source in [link, json] {
+            let data = import(source).unwrap();
+            let profile = &data["profiles"][0];
+            assert_eq!(profile["country"], "de");
+            assert!(profile["out"].get("country").is_none());
+            assert_eq!(
+                crate::country::Countries::new(&data).get(0).unwrap().code,
+                "DE"
+            );
+        }
     }
     #[test]
     fn rejects_empty_profiles() {

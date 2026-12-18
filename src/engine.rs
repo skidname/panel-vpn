@@ -1,10 +1,13 @@
-use crate::profiles::{dir, load, save, wide, R};
+use crate::{
+    journal::Journal,
+    profiles::{dir, load, save, wide, R},
+};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::{json, Value};
 use std::{
     io::{BufRead, BufReader, Read, Write},
     mem::{size_of, zeroed},
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
     os::windows::{io::AsRawHandle, process::CommandExt},
     path::PathBuf,
     process::{Child, Command, Stdio},
@@ -31,7 +34,7 @@ impl Mode {
     pub fn name(self) -> &'static str {
         match self {
             Self::Proxy => "Системный прокси",
-            Self::Tun => "VPN · TUN",
+            Self::Tun => "VPN (TUN)",
             Self::Local => "Локальный прокси",
         }
     }
@@ -146,8 +149,66 @@ impl Drop for Core {
 fn listen() -> R<TcpListener> {
     TcpListener::bind(("127.0.0.1", 0)).map_err(|_| FAIL)
 }
+// Resolve only the VPN endpoint on the physical network, before TUN changes
+// Windows DNS. Keep SNI, Reality and transport settings and never change the saved profile.
+fn prepare_endpoint(cfg: &mut Value) -> R<()> {
+    let server = cfg["outbounds"][0]["server"]
+        .as_str()
+        .ok_or(FAIL)?
+        .to_owned();
+    if server.trim_matches(['[', ']']).parse::<IpAddr>().is_ok() {
+        return Ok(());
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let hostname = server.clone();
+    thread::spawn(move || {
+        let addrs = (hostname.as_str(), 0)
+            .to_socket_addrs()
+            .map(|list| list.map(|s| s.ip()).collect::<Vec<_>>());
+        let _ = tx.send(addrs);
+    });
+    let ips = rx
+        .recv_timeout(Duration::from_secs(5))
+        .map_err(|_| "DNS не ответил при поиске VPN-сервера")?
+        .map_err(|_| "Windows не нашла адрес VPN-сервера")?;
+    apply_endpoint(cfg, &server, &ips)
+}
+fn apply_endpoint(cfg: &mut Value, server: &str, ips: &[IpAddr]) -> R<()> {
+    match ips {
+        [] => Err("У VPN-сервера нет доступных адресов"),
+        [ip] => {
+            let out = &mut cfg["outbounds"][0];
+            if out["tls"]["enabled"] == true
+                && out["tls"]["server_name"].as_str().is_none_or(str::is_empty)
+            {
+                out["tls"]["server_name"] = json!(server);
+            }
+            out["server"] = json!(ip);
+            Ok(())
+        }
+        _ => {
+            // Preserve all A/AAAA answers for sing-box's connection fallback.
+            let strategy = if ips.iter().all(IpAddr::is_ipv4) {
+                "ipv4_only"
+            } else if ips.iter().all(IpAddr::is_ipv6) {
+                "ipv6_only"
+            } else {
+                "prefer_ipv4"
+            };
+            cfg["dns"]["servers"]
+                .as_array_mut()
+                .ok_or(FAIL)?
+                .push(json!({
+                    "type":"hosts","tag":"endpoint","predefined":{(server):ips}
+                }));
+            cfg["outbounds"][0]["domain_resolver"] =
+                json!({"server":"endpoint","strategy":strategy});
+            Ok(())
+        }
+    }
+}
 pub fn config(out: &Value, mode: Mode, port: u16, ctrl: u16, token: &str) -> Value {
-    let mut v = json!({"log":{"disabled":true},"outbounds":[out],
+    let mut v = json!({"log":{"level":"debug","timestamp":false},"outbounds":[out],
  "inbounds":[{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":port}],
  "route":{"final":"tunnel","default_domain_resolver":"base"},
  "dns":{"servers":[{"type":"local","tag":"base"}]},
@@ -155,12 +216,18 @@ pub fn config(out: &Value, mode: Mode, port: u16, ctrl: u16, token: &str) -> Val
     if mode == Mode::Tun {
         v["inbounds"] = json!([{"type":"tun","tag":"in","address":["172.29.55.1/30","fdfe:1234::1/126"],"auto_route":true,"strict_route":true,"stack":"mixed","dns_mode":"hijack"}]);
         v["route"]["auto_detect_interface"] = json!(true);
-        v["route"]["rules"] = json!([{"port":53,"action":"hijack-dns"}]);
+        // Read a domain hint for web traffic without overriding the packet destination.
+        v["route"]["rules"] = json!([
+            {"port":53,"action":"hijack-dns"},
+            {"port":[80,443,8080,8443],"action":"sniff","sniffer":["tls","http","quic"],"timeout":"100ms"}
+        ]);
         v["dns"]["servers"]
             .as_array_mut()
             .unwrap()
             .push(json!({"type":"https","tag":"remote","server":"1.1.1.1","detour":"tunnel"}));
         v["dns"]["final"] = json!("remote");
+        v["dns"]["optimistic"] = json!({"enabled":true,"timeout":"1m"});
+        v["dns"]["timeout"] = json!("5s");
     }
     v
 }
@@ -171,7 +238,7 @@ pub enum Sample {
 fn request(port: u16, token: &str, path: &str) -> Option<BufReader<TcpStream>> {
     let mut sock = TcpStream::connect_timeout(
         &SocketAddr::from(([127, 0, 0, 1], port)),
-        Duration::from_millis(300),
+        Duration::from_millis(if path == "/version" { 20 } else { 300 }),
     )
     .ok()?;
     sock.set_read_timeout(Some(Duration::from_secs(8))).ok()?;
@@ -235,6 +302,7 @@ impl Core {
         mode: Mode,
         serial: u64,
         tx: Sender<Sample>,
+        journal: Journal,
         measure: bool,
     ) -> R<Self> {
         if mode == Mode::Tun && !admin() {
@@ -250,7 +318,8 @@ impl Core {
         let mut bytes = [0u8; 32];
         getrandom::getrandom(&mut bytes).map_err(|_| FAIL)?;
         let key = URL_SAFE_NO_PAD.encode(bytes);
-        let cfg = config(&profile["out"], mode, port, ctrl, &key);
+        let mut cfg = config(&profile["out"], mode, port, ctrl, &key);
+        prepare_endpoint(&mut cfg)?;
         let job = unsafe {
             let j = CreateJobObjectW(null(), null());
             if j.is_null() {
@@ -276,7 +345,7 @@ impl Core {
             .creation_flags(0x08000000)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn();
         let Ok(child) = spawn else {
             unsafe {
@@ -293,9 +362,19 @@ impl Core {
         if unsafe { AssignProcessToJobObject(job, core.child.as_raw_handle()) } == 0 {
             return Err(FAIL);
         }
+        let stderr = core.child.stderr.take().ok_or(FAIL)?;
+        thread::spawn(move || journal.read(serial, stderr));
         drop(first);
         drop(second);
-        serde_json::to_writer(core.child.stdin.take().ok_or(FAIL)?, &cfg).map_err(|_| FAIL)?;
+        {
+            let bytes = zeroize::Zeroizing::new(serde_json::to_vec(&cfg).map_err(|_| FAIL)?);
+            core.child
+                .stdin
+                .take()
+                .ok_or(FAIL)?
+                .write_all(&bytes)
+                .map_err(|_| FAIL)?;
+        }
         let now = Instant::now();
         loop {
             if !core.alive() || now.elapsed() > Duration::from_secs(9) {
@@ -304,7 +383,7 @@ impl Core {
             if request(ctrl, &key, "/version").is_some() {
                 break;
             }
-            thread::sleep(Duration::from_millis(45));
+            thread::sleep(Duration::from_millis(8));
         }
         if mode == Mode::Proxy {
             enable_proxy(port)?;
@@ -321,5 +400,39 @@ impl Core {
             });
         }
         Ok(core)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bootstrap_preserves_tls_and_tunneled_dns() {
+        let out = json!({"type":"vless","tag":"tunnel","server":"node.example","server_port":443,
+            "tls":{"enabled":true,"server_name":"sni.example","reality":{"enabled":true}}});
+        let mut cfg = config(&out, Mode::Tun, 13000, 13001, "test");
+        apply_endpoint(&mut cfg, "node.example", &["192.0.2.3".parse().unwrap()]).unwrap();
+        assert_eq!(cfg["outbounds"][0]["server"], "192.0.2.3");
+        assert_eq!(cfg["outbounds"][0]["tls"], out["tls"]);
+        assert_eq!(out["server"], "node.example");
+        assert_eq!(cfg["dns"]["final"], "remote");
+        assert_eq!(cfg["dns"]["servers"][1]["detour"], "tunnel");
+        assert_eq!(cfg["route"]["rules"][0]["action"], "hijack-dns");
+        assert_eq!(cfg["inbounds"][0]["strict_route"], true);
+    }
+
+    #[test]
+    fn bootstrap_keeps_all_candidates_on_dual_stack() {
+        let out = json!({"type":"socks","tag":"tunnel","server":"node.example","server_port":1080});
+        let mut cfg = config(&out, Mode::Local, 13000, 13001, "test");
+        assert!(apply_endpoint(&mut cfg, "node.example", &[]).is_err());
+        let ips = ["2001:db8::1".parse().unwrap(), "192.0.2.1".parse().unwrap()];
+        apply_endpoint(&mut cfg, "node.example", &ips).unwrap();
+        assert_eq!(
+            cfg["dns"]["servers"][1]["predefined"]["node.example"],
+            json!(ips)
+        );
+        assert_eq!(cfg["outbounds"][0]["domain_resolver"]["server"], "endpoint");
+        assert_eq!(cfg["outbounds"][0]["server"], "node.example");
     }
 }

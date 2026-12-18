@@ -1,6 +1,67 @@
 use crate::typeface;
 use std::ptr::null_mut;
 use windows_sys::Win32::Graphics::{Gdi::*, GdiPlus::*};
+use windows_sys::Win32::UI::Shell::{IUnknown_AtomicRelease, SHCreateMemStream};
+
+pub struct Flags {
+    bitmap: *mut GpBitmap,
+}
+impl Flags {
+    pub fn load() -> Option<Self> {
+        let png = include_bytes!("../assets/flags.png");
+        unsafe {
+            let mut stream = SHCreateMemStream(png.as_ptr(), png.len() as u32);
+            if stream.is_null() {
+                return None;
+            }
+            let mut bitmap = null_mut();
+            if GdipCreateBitmapFromStream(stream, &mut bitmap) != 0 {
+                IUnknown_AtomicRelease(&mut stream);
+                return None;
+            }
+            // Convert once to premultiplied BGRA, not on each scaled tile draw.
+            let mut atlas = null_mut();
+            let status = GdipCloneBitmapAreaI(0, 0, 1280, 1280, 0xe200b, bitmap, &mut atlas);
+            GdipDisposeImage(bitmap.cast());
+            IUnknown_AtomicRelease(&mut stream);
+            (status == 0).then(|| Self { bitmap: atlas })
+        }
+    }
+    pub fn draw(&self, c: &Canvas, tile: usize, x: f32, y: f32, radius: f32) {
+        let sx = (tile % 16 * 80 + 4) as f32;
+        let sy = (tile / 16 * 80 + 4) as f32;
+        unsafe {
+            let mut state = 0;
+            GdipSaveGraphics(c.g, &mut state);
+            GdipSetInterpolationMode(c.g, InterpolationModeHighQualityBicubic);
+            GdipSetPixelOffsetMode(c.g, PixelOffsetModeHalf);
+            GdipDrawImageRectRect(
+                c.g,
+                self.bitmap.cast(),
+                x - radius,
+                y - radius,
+                radius * 2.,
+                radius * 2.,
+                sx,
+                sy,
+                72.,
+                72.,
+                UnitPixel,
+                std::ptr::null(),
+                0,
+                null_mut(),
+            );
+            GdipRestoreGraphics(c.g, state);
+        }
+    }
+}
+impl Drop for Flags {
+    fn drop(&mut self) {
+        unsafe {
+            GdipDisposeImage(self.bitmap.cast());
+        }
+    }
+}
 
 pub struct Fonts(Vec<windows_sys::Win32::Foundation::HANDLE>);
 impl Fonts {
@@ -138,7 +199,6 @@ impl Canvas {
         } else {
             [255, 10, 95, 246, 225, 235]
         };
-        GdipGraphicsClear(g, gray(bg));
         Self {
             g,
             scale,
@@ -148,6 +208,11 @@ impl Canvas {
             card: gray(card),
             line: gray(line),
             hi: gray(hi),
+        }
+    }
+    pub fn clear(&self) {
+        unsafe {
+            GdipGraphicsClear(self.g, self.bg);
         }
     }
     pub fn width(&self, s: &str, size: f32, bold: bool) -> f32 {
@@ -323,6 +388,22 @@ impl Canvas {
                 self.dot(x, y + 56., 4.8, self.ink);
             }
         }
+    }
+    pub fn terminal(&self, x: f32, y: f32, col: u32) {
+        self.stroke(&[(x - 7., y - 5.), (x - 2., y), (x - 7., y + 5.)], 1.9, col);
+        self.stroke(&[(x + 1., y + 5.), (x + 8., y + 5.)], 1.9, col);
+    }
+    pub fn check(&self, x: f32, y: f32, r: f32, bg: u32, fg: u32) {
+        self.dot(x, y, r, bg);
+        self.stroke(
+            &[
+                (x - r * 0.46, y),
+                (x - r * 0.12, y + r * 0.34),
+                (x + r * 0.48, y - r * 0.32),
+            ],
+            1.8,
+            fg,
+        );
     }
     pub fn star(&self, x: f32, y: f32, full: bool, col: u32) {
         let points = (0..=10)
