@@ -29,7 +29,21 @@ const icons = [
   inset(read('directions_16_filled'), -1.08),
   inset(read('pause_circle_16_filled'), -0.63),
   inset(read('play_circle_16_filled'), -0.63),
-  read('delete_16_filled')
+  read('delete_16_filled'),
+  inset(read('gauge_16_filled'), -0.62),
+  inset(read('arrow_clockwise_16_filled').replace('<path', '<path stroke="#000" stroke-width=".58"'), 0.26),
+  inset(read('arrow_import_16_filled').replace('<path', '<path stroke="#000" stroke-width=".56"'), -0.28),
+  read('desktop_arrow_down_16_filled'),
+  inset(read('shield_checkmark_16_filled'), -0.23),
+  inset(read('arrow_sync_circle_16_filled'), -0.62),
+  inset(read('sparkle_16_filled').replace('<path', '<path stroke="#000" stroke-width=".46"'), 0.35),
+  inset(read('cube_16_filled'), -0.62),
+  inset(read('history_16_filled').replace('<path', '<path stroke="#000" stroke-width=".4"'), 0.32),
+  read('globe_16_filled'),
+  read('chat_multiple_16_filled'),
+  read('apps_16_filled'),
+  read('folder_16_filled'),
+  read('checkmark_circle_16_filled')
 ]
 async function build() {
   const buffers = []

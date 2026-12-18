@@ -191,10 +191,11 @@ impl App {
         let squeeze = if pressed { 2. } else { 0. };
         let width = w - (w - h) * shrink;
         let bg = fade(fill, (255. * appear.powi(2)) as u32);
-        c.rounded(
+        c.elastic(
             Rect(mx - width * 0.5, y, width, h).shrink(squeeze),
             h * 0.5,
             bg,
+            self.flex(Act::Main) * 7. * appear,
         );
         // The text and the globe take turns crossing the middle of the button.
         // Keep the globe at its final position while any lettering is visible.

@@ -1,4 +1,5 @@
 use super::*;
+use crate::chrome::{self, Icon};
 
 impl App {
     pub(super) fn update_banner(&mut self, c: &Canvas, y: f32) {
@@ -43,6 +44,14 @@ impl App {
         let width = right - x;
         let top = self.responsive(126., 136.);
         let row = self.responsive(50., 58.);
+        let indent = self.responsive(28., 32.);
+        let label_x = x + indent;
+        let label_w = width - indent;
+        let icon_color = if self.dark {
+            mix(c.muted, c.bg, 0.30)
+        } else {
+            mix(c.muted, c.ink, 0.17)
+        };
         let size = 14.;
         let detail_size = 12.5;
         c.text(
@@ -62,29 +71,33 @@ impl App {
             false,
             13.,
         );
-        for (i, (act, title, detail, enabled)) in [
+        for (i, (act, icon, title, detail, enabled)) in [
             (
                 Act::Tray,
+                Icon::Tray,
                 "Оставлять Panel в трее",
                 "При закрытии окна VPN продолжит работать",
                 self.close_to_tray,
             ),
             (
                 Act::AlwaysAdmin,
+                Icon::Admin,
                 "Запускать от имени администратора",
                 "Windows запросит права при запуске Panel",
                 self.always_admin,
             ),
             (
                 Act::AutoUpdates,
+                Icon::Updates,
                 "Проверять обновления",
                 "При запуске и затем каждые 12 часов",
                 self.updates.automatic,
             ),
             (
                 Act::Experimental,
+                Icon::Motion,
                 "Экспериментальные анимации",
-                "Изгиб края меню при наведении на строку",
+                "Плавный изгиб меню и кнопок при наведении",
                 self.experimental,
             ),
         ]
@@ -95,9 +108,11 @@ impl App {
             let mid = y + row * 0.5;
             c.rounded(Rect(x, y, width, 1.), 0., c.line);
             let target = Rect(x, y, width, row);
+            let t = self.flex(act);
+            chrome::icon(c, icon, x + 9., mid, mix(icon_color, c.ink, t * 0.3));
             c.text(
                 title,
-                Rect(x, mid - 22., width - 49., 24.),
+                Rect(label_x, mid - 22., label_w - 49., 24.),
                 size,
                 true,
                 c.ink,
@@ -105,14 +120,14 @@ impl App {
             );
             c.text(
                 detail,
-                Rect(x, mid + 1., width - 49., 21.),
+                Rect(label_x, mid + 1., label_w - 49., 21.),
                 detail_size,
                 false,
                 c.muted,
                 0,
             );
             let sx = right - 40.;
-            c.rounded(
+            c.elastic(
                 Rect(sx, mid - 11., 40., 22.),
                 11.,
                 if enabled {
@@ -120,6 +135,7 @@ impl App {
                 } else {
                     mix(c.card, c.muted, 0.42)
                 },
+                2. * t,
             );
             c.dot(
                 sx + if enabled { 29. } else { 11. },
@@ -134,9 +150,10 @@ impl App {
         let end = h - 60.;
         c.rounded(Rect(x, y, width, 1.), 0., c.line);
         let title = format!("Panel {}", updates::VERSION);
+        chrome::icon(c, Icon::Version, x + 9., y + 36., icon_color);
         c.text(
             &title,
-            Rect(x, y + 14., width - 142., 24.),
+            Rect(label_x, y + 14., label_w - 142., 24.),
             size,
             true,
             c.ink,
@@ -180,7 +197,7 @@ impl App {
         };
         c.text(
             &status,
-            Rect(x, y + 37., width, 21.),
+            Rect(label_x, y + 37., label_w, 21.),
             detail_size,
             false,
             c.muted,
@@ -219,9 +236,10 @@ impl App {
                 13.,
             );
         } else {
+            chrome::icon(c, Icon::History, x + 9., y + 117., icon_color);
             c.text(
                 "Обновления из GitHub Releases",
-                Rect(x, y + 93., width, 24.),
+                Rect(label_x, y + 93., label_w, 24.),
                 size,
                 true,
                 c.ink,
@@ -229,7 +247,7 @@ impl App {
             );
             c.text(
                 "Вы сами решаете, когда скачать и установить их.",
-                Rect(x, y + 118., width, 23.),
+                Rect(label_x, y + 118., label_w, 23.),
                 detail_size,
                 false,
                 c.muted,

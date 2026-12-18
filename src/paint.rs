@@ -8,7 +8,12 @@ pub struct Flags {
 }
 impl Flags {
     pub fn load() -> Option<Self> {
-        let png = include_bytes!("../assets/flags.png");
+        Self::atlas(include_bytes!("../assets/flags.png"), 1280)
+    }
+    pub fn logos() -> Option<Self> {
+        Self::atlas(include_bytes!("../assets/routes.png"), 240)
+    }
+    fn atlas(png: &'static [u8], height: i32) -> Option<Self> {
         unsafe {
             let mut stream = SHCreateMemStream(png.as_ptr(), png.len() as u32);
             if stream.is_null() {
@@ -21,7 +26,7 @@ impl Flags {
             }
             // Convert once to premultiplied BGRA, not on each scaled tile draw.
             let mut atlas = null_mut();
-            let status = GdipCloneBitmapAreaI(0, 0, 1280, 1280, 0xe200b, bitmap, &mut atlas);
+            let status = GdipCloneBitmapAreaI(0, 0, 1280, height, 0xe200b, bitmap, &mut atlas);
             GdipDisposeImage(bitmap.cast());
             IUnknown_AtomicRelease(&mut stream);
             (status == 0).then(|| Self { bitmap: atlas })
@@ -80,7 +85,7 @@ impl Flags {
         let prev = old
             .filter(|id| *id != tile && age < 0.34)
             .and_then(|id| self.cloth(id));
-        let n = (radius.min(10.) * 2. * c.scale()).round() as i32;
+        let n = (radius * 2. * c.scale()).round() as i32;
         let pad = (n + 4) / 5;
         let h = n + 2 * pad;
         let mut frame = vec![0u32; (h * n) as usize];
@@ -136,7 +141,6 @@ impl Flags {
     pub fn draw(&self, c: &Canvas, tile: usize, x: f32, y: f32, radius: f32) {
         let sx = (tile % 16 * 80 + 8) as f32;
         let sy = (tile / 16 * 80 + 8) as f32;
-        let radius = radius.min(10.);
         unsafe {
             let mut state = 0;
             GdipSaveGraphics(c.g, &mut state);
@@ -478,20 +482,64 @@ impl Canvas {
         }
     }
 
-    // The fill, hover stripe and stroke share one contour. Only the section
-    // adjacent to the pointer bends outwards, including on the last row.
+    // Buttons use the same curved sides as a menu with a single row.
+    pub fn elastic(&self, r: Rect, radius: f32, fill: u32, reach: f32) {
+        if reach <= 0.01 {
+            self.rounded(r, radius, fill);
+            return;
+        }
+        let band = MenuBand {
+            mid: r.1 + r.3 * 0.5,
+            height: r.3.min(28.),
+            reach,
+            alpha: 0.,
+        };
+        self.contour(r, radius, band, fill, false);
+    }
+
+    // Keep adjacent segments inside their own cells as the corners flex.
+    pub fn segment(&self, r: Rect, radius: f32, fill: u32, amount: f32) {
+        let dx = 3. * amount;
+        let dy = 2. * amount;
+        self.elastic(
+            Rect(r.0 + dx, r.1 - dy, r.2 - 2. * dx, r.3 + 2. * dy),
+            radius,
+            fill,
+            dx,
+        );
+    }
+
     pub fn menu_band(&self, r: Rect, radius: f32, band: MenuBand) {
+        self.contour(r, radius, band, self.card, true);
+    }
+
+    pub fn menu_shadow(&self, r: Rect, radius: f32, amount: f32) {
+        let strength = amount.clamp(0., 1.) * if self.bg < self.ink { 1. } else { 0.32 };
+        for (pad, alpha) in [(11., 6.), (8., 10.), (5., 16.), (3., 25.), (1., 32.)] {
+            let mut layer = r.shrink(-pad);
+            layer.1 += 2. + pad * 0.25;
+            self.rounded(layer, radius + pad, fade(0, (alpha * strength) as u32));
+        }
+    }
+
+    fn contour(&self, r: Rect, radius: f32, band: MenuBand, fill: u32, menu: bool) {
         let Rect(x, y, w, h) = r;
         let mid = band.mid;
         let half = band.height * 0.5;
-        let radius = radius.min(h / 2.);
+        let radius = radius.min(h / 2.).min(w / 2.);
+        // Blend into one continuous quarter ellipse at the first/last item.
+        // End the highlight at that same edge, including the menu's padding.
+        let near = |gap: f32| {
+            let t = (1. - (gap - 8.) / (radius + 4.)).clamp(0., 1.);
+            t * t * (3. - 2. * t)
+        };
+        let top = (mid - half - y).max(0.);
+        let bottom = (y + h - mid - half).max(0.);
         unsafe {
             let mut path = null_mut();
             if GdipCreatePath(FillModeWinding, &mut path) != 0 {
                 return;
             }
-            // Each quadrant runs from the horizontal edge to the widest point
-            // of the bulge. Shorten the shoulder as it meets a corner.
             for (edge, sign, end, dir, reverse) in [
                 (x + w, 1., y, 1., false),
                 (x + w, 1., y + h, -1., true),
@@ -499,12 +547,16 @@ impl Canvas {
                 (x, -1., y, 1., true),
             ] {
                 let distance = (mid - end) * dir;
-                let corner = radius.min(distance * 0.56);
+                let proximity = if distance <= radius {
+                    1.
+                } else {
+                    near(distance - half) * (band.reach / 3.).min(1.)
+                };
+                let corner = radius.min(distance) + (distance - radius).max(0.) * proximity;
                 let join = (distance - half - 10.).max(corner);
-                let near = ((half + radius + 7. - distance) / (radius + 7.)).clamp(0., 1.);
-                let side = edge + sign * near * band.reach * 0.88;
+                let side = edge + sign * proximity * band.reach;
                 let outer = edge + sign * band.reach;
-                let bend = (distance - join) * 0.46;
+                let bend = (distance - join).max(0.) * 0.46;
                 let bezier = |a: (f32, f32), b: (f32, f32), c: (f32, f32), d: (f32, f32)| {
                     let [p, q, s, t] = if reverse { [d, c, b, a] } else { [a, b, c, d] };
                     GdipAddPathBezier(path, p.0, p.1, q.0, q.1, s.0, s.1, t.0, t.1);
@@ -512,8 +564,12 @@ impl Canvas {
                 let arc = || {
                     bezier(
                         (edge - sign * radius, end),
-                        (edge - sign * radius * 0.44 + sign * near * band.reach, end),
-                        (side, end + dir * corner * 0.44),
+                        (
+                            edge - sign * radius
+                                + sign * (radius + proximity * band.reach) * 0.552285,
+                            end,
+                        ),
+                        (side, end + dir * corner * 0.447715),
                         (side, end + dir * corner),
                     )
                 };
@@ -525,7 +581,9 @@ impl Canvas {
                         (outer, mid),
                     )
                 };
-                if reverse {
+                if proximity >= 1. {
+                    arc();
+                } else if reverse {
                     bulge();
                     arc();
                 } else {
@@ -535,16 +593,23 @@ impl Canvas {
             }
             GdipClosePathFigure(path);
             let mut brush = null_mut();
-            GdipCreateSolidFill(self.card, &mut brush);
+            GdipCreateSolidFill(fill, &mut brush);
             GdipFillPath(self.g, brush.cast(), path);
+            if !menu {
+                GdipDeleteBrush(brush.cast());
+                GdipDeletePath(path);
+                return;
+            }
             let mut state = 0;
             GdipSaveGraphics(self.g, &mut state);
+            let start = mid - half - near(top) * (top + 1.);
+            let end = mid + half + near(bottom) * (bottom + 1.);
             GdipSetClipRect(
                 self.g,
                 x - band.reach - 1.,
-                mid - half,
+                start,
                 w + band.reach * 2. + 2.,
-                band.height,
+                end - start,
                 CombineModeIntersect,
             );
             GdipSetSolidFillColor(
@@ -696,23 +761,13 @@ impl Canvas {
         }
         self.stroke(&points, 1.55, if full { self.ink } else { col });
     }
-    pub fn graph(&self, r: Rect, values: &[Option<f32>], big: bool) {
+    pub fn graph(&self, r: Rect, values: &[Option<f32>]) {
         let peak = values.iter().flatten().copied().fold(0.001f32, f32::max);
-        if big {
-            for i in 0..5 {
-                self.rounded(Rect(r.0, r.1 + r.3 * i as f32 / 4., r.2, 1.), 0., self.line)
-            }
+        for i in 0..5 {
+            self.rounded(Rect(r.0, r.1 + r.3 * i as f32 / 4., r.2, 1.), 0., self.line)
         }
         if values.iter().flatten().count() == 0 {
-            if big {
-                self.center("Пока нет измерений", r, 15., false, self.muted)
-            } else {
-                self.stroke(
-                    &[(r.0, r.1 + r.3 * 0.75), (r.0 + r.2, r.1 + r.3 * 0.75)],
-                    1.4,
-                    self.line,
-                )
-            }
+            self.center("Пока нет измерений", r, 15., false, self.muted);
             return;
         }
         let mut points = Vec::new();
@@ -726,8 +781,8 @@ impl Canvas {
             }
         }
         if let Some(&(x, y)) = points.last() {
-            self.stroke(&points, if big { 2.1 } else { 1.5 }, self.ink);
-            self.dot(x, y, if big { 3.2 } else { 2. }, self.ink);
+            self.stroke(&points, 2.1, self.ink);
+            self.dot(x, y, 3.2, self.ink);
         }
     }
 }

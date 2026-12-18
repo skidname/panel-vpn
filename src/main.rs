@@ -7,6 +7,7 @@ mod engine;
 mod journal;
 mod paint;
 mod profiles;
+mod routes;
 mod transition;
 mod tray;
 mod typeface;
@@ -38,6 +39,7 @@ use windows_sys::{
 thread_local! {static STATE:RefCell<Option<App>>=const{RefCell::new(None)};}
 const CLASS: windows_sys::core::PCWSTR = w!("LocalPanel.SingleWindow.v1");
 const WM_ENGINE_EVENT: u32 = WM_APP + 1;
+const WM_BROWSE_ROUTE: u32 = WM_APP + 3;
 fn wake_window(hwnd: usize) {
     if hwnd != 0 {
         unsafe {
@@ -331,6 +333,31 @@ const EDIT_DARK: isize = 1;
 const EDIT_SEARCH: isize = 2;
 const EDIT_SHORT: isize = 4;
 const EDIT_OWNED: isize = 8;
+const EDIT_ROUTES: isize = 16;
+const EDIT_ROUTE_INPUT: isize = 32;
+const MOUSE_LEAVE: u32 = 0x02A3;
+
+// The native EDIT owns the middle of a search box. Crossing into it should
+// keep the same highlight as the icon and the surrounding padding.
+unsafe fn search_hover(a: &mut App) {
+    let mut p: POINT = zeroed();
+    let next = if a.searching() && GetCursorPos(&mut p) != 0 {
+        let under = WindowFromPoint(p);
+        if under == a.edit && !a.edit.is_null() {
+            Some(Act::Search)
+        } else if under == a.hwnd && ScreenToClient(a.hwnd, &mut p) != 0 {
+            a.hit(p.x as f32 / a.scale, p.y as f32 / a.scale)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if next != a.hover {
+        a.change_hover(next);
+        redraw_hover(a);
+    }
+}
 unsafe fn style_edit(a: &App) {
     let mut flags = EDIT_OWNED;
     if a.dark {
@@ -341,6 +368,13 @@ unsafe fn style_edit(a: &App) {
     }
     if a.small || a.picker {
         flags |= EDIT_SHORT;
+    }
+    if a.page == ui::ROUTES {
+        flags |= if a.adding_route() {
+            EDIT_ROUTE_INPUT
+        } else {
+            EDIT_ROUTES
+        };
     }
     SetWindowLongPtrW(a.edit, GWLP_USERDATA, flags);
 }
@@ -362,6 +396,23 @@ unsafe extern "system" fn edit_proc(
 ) -> LRESULT {
     let flags = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     let managed = flags & EDIT_OWNED != 0;
+    if managed && flags & EDIT_SEARCH != 0 && matches!(m, WM_MOUSEMOVE | MOUSE_LEAVE) {
+        if m == WM_MOUSEMOVE {
+            TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            });
+        }
+        STATE.with(|s| {
+            if let Ok(mut state) = s.try_borrow_mut() {
+                if let Some(a) = state.as_mut().filter(|a| a.edit == hwnd) {
+                    search_hover(a);
+                }
+            }
+        });
+    }
     if managed && matches!(m, WM_SETFOCUS | WM_KILLFOCUS) {
         let result = DefSubclassProc(hwnd, m, wp, lp);
         InvalidateRect(hwnd, null(), 0);
@@ -379,7 +430,13 @@ unsafe extern "system" fn edit_proc(
                 (
                     null_mut(),
                     SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT,
-                    ui::search_hint(flags & EDIT_SHORT != 0),
+                    if flags & EDIT_ROUTE_INPUT != 0 {
+                        w!("PID, путь к EXE или домен")
+                    } else if flags & EDIT_ROUTES != 0 {
+                        w!("Поиск")
+                    } else {
+                        ui::search_hint(flags & EDIT_SHORT != 0)
+                    },
                 )
             })
         } else {
@@ -433,7 +490,43 @@ unsafe extern "system" fn edit_proc(
     }
     DefSubclassProc(hwnd, m, wp, lp)
 }
+// The file picker pumps its own message loop. Don't hold a borrow of STATE
+// while the parent window is receiving paints or engine events.
+unsafe fn browse_route(hwnd: HWND) {
+    use windows_sys::Win32::UI::Controls::Dialogs::*;
+    if !STATE.with(|s| s.borrow().as_ref().is_some_and(App::adding_route)) {
+        return;
+    }
+    let mut path = vec![0u16; 32768];
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: w!("Программы (*.exe)\0*.exe\0"),
+        lpstrTitle: w!("Выберите программу"),
+        lpstrFile: path.as_mut_ptr(),
+        nMaxFile: path.len() as u32,
+        Flags: OFN_FILEMUSTEXIST
+            | OFN_PATHMUSTEXIST
+            | OFN_NOCHANGEDIR
+            | OFN_EXPLORER
+            | OFN_HIDEREADONLY,
+        ..zeroed()
+    };
+    if GetOpenFileNameW(&mut dialog) != 0 {
+        let len = path.iter().position(|&x| x == 0).unwrap_or(path.len());
+        STATE.with(|s| {
+            if let Some(a) = s.borrow_mut().as_mut() {
+                a.add_route(&String::from_utf16_lossy(&path[..len]));
+            }
+        });
+        redraw(hwnd);
+    }
+}
 unsafe extern "system" fn wnd(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if m == WM_BROWSE_ROUTE {
+        browse_route(hwnd);
+        return 0;
+    }
     if m == WM_CTLCOLOREDIT {
         let flags = GetWindowLongPtrW(lp as HWND, GWLP_USERDATA);
         return edit_colors(wp as HDC, flags) as isize;
@@ -521,10 +614,7 @@ unsafe extern "system" fn wnd(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     if next.is_some() { IDC_HAND } else { IDC_ARROW },
                 ));
             }
-            0x02A3 => {
-                a.change_hover(None);
-                redraw_hover(a)
-            }
+            MOUSE_LEAVE => search_hover(a),
             WM_LBUTTONDOWN => {
                 let (x, y) = pt(lp, a.scale);
                 a.press = a.hit(x, y);
@@ -768,12 +858,14 @@ unsafe fn run() {
                 }
                 let action = match key {
                     0x4c if ctrl => Act::Console,
+                    0x52 if ctrl => Act::Routes,
                     0xbc if ctrl => Act::Settings,
                     0x51 if ctrl => Act::Exit,
                     VK_ESCAPE if a.choosing || a.picker => Act::Dismiss,
                     VK_ESCAPE if a.page != 0 => Act::Cancel,
                     VK_ESCAPE => Act::Min,
                     VK_RETURN if a.page == 3 => Act::Submit,
+                    VK_RETURN if a.adding_route() => Act::Route(ui::RouteAction::ConfirmAdd),
                     VK_RETURN | VK_SPACE if a.choosing => Act::Dismiss,
                     VK_RETURN if a.picker => a.picker_enter(),
                     VK_RETURN | VK_SPACE if a.page == 0 && !a.picker => Act::Main,

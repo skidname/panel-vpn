@@ -1,0 +1,36 @@
+# id | category | name | executable names | domain suffixes | icon background | glyph
+chrome|0|Google Chrome|chrome.exe|||
+yandex|0|Яндекс Браузер|browser.exe|||
+opera|0|Opera|opera.exe|||
+opera-gx|0|Opera GX|opera.exe|||
+firefox|0|Firefox|firefox.exe|||
+zenbrowser|0|Zen Browser|zen.exe zen-browser.exe||f3dfc5|24201c
+edge|0|Microsoft Edge|msedge.exe|||
+brave|0|Brave|brave.exe|||
+vivaldi|0|Vivaldi|vivaldi.exe|||
+librewolf|0|LibreWolf|librewolf.exe||116797|ffffff
+discord|1|Discord|Discord.exe DiscordCanary.exe DiscordPTB.exe|discord.com discordapp.com discord.gg discord.media discordapp.net discordcdn.com discordstatus.com discord.co dis.gd|5865f2|ffffff
+telegram|1|Telegram|Telegram.exe|telegram.org telegram.me telegram.dog t.me tdesktop.com telegram-cdn.org telesco.pe|28a8e9|ffffff
+whatsapp|1|WhatsApp|WhatsApp.exe|whatsapp.com whatsapp.net wa.me|20c968|ffffff
+signal|1|Signal|Signal.exe|signal.org signal.art signal.me signal.group|3976f6|ffffff
+viber|1|Viber|Viber.exe|viber.com viber.co|7966e8|ffffff
+zoom|1|Zoom|Zoom.exe|zoom.us zoom.com zoomcdn.net|2d8cff|ffffff
+openai|2|ChatGPT|ChatGPT.exe|chatgpt.com openai.com oaistatic.com oaiusercontent.com|ffffff|121212
+claude|2|Claude|Claude.exe|claude.ai claude.com anthropic.com claudeusercontent.com|fff4ea|color
+gemini|2|Gemini||gemini.google.com aistudio.google.com generativelanguage.googleapis.com makersuite.google.com|ffffff|color
+grok|2|Grok|Grok.exe|grok.com x.ai|161616|ffffff
+copilot|2|Microsoft Copilot|Copilot.exe|copilot.microsoft.com copilot.cloud.microsoft|ffffff|color
+deepseek|2|DeepSeek|DeepSeek.exe|deepseek.com|ffffff|color
+perplexity|2|Perplexity|Perplexity.exe|perplexity.ai pplx.ai|ffffff|color
+mistral|2|Le Chat||mistral.ai|ffffff|color
+youtube|3|YouTube||youtube.com youtu.be youtube-nocookie.com youtubei.googleapis.com youtube.googleapis.com googlevideo.com ytimg.com yt3.ggpht.com youtubekids.com|ffffff|ff0033
+spotify|3|Spotify|Spotify.exe|spotify.com spotifycdn.com spotifycdn.net scdn.co spotify.net spoti.fi|1ed760|101010
+twitch|3|Twitch|Twitch.exe|twitch.tv ttvnw.net jtvnw.net twitchcdn.net twitchsvc.net|9146ff|ffffff
+netflix|3|Netflix|Netflix.exe|netflix.com netflix.net nflxext.com nflximg.com nflximg.net nflxso.net nflxvideo.net|111111|ef1426
+steam|3|Steam|steam.exe steamwebhelper.exe|steampowered.com steamcommunity.com steamstatic.com steamcontent.com steamserver.net steam-chat.com|194676|ffffff
+github|3|GitHub|GitHubDesktop.exe|github.com githubassets.com githubusercontent.com|ffffff|121212
+x|3|X||x.com twitter.com twimg.com t.co|141414|ffffff
+instagram|3|Instagram|Instagram.exe|instagram.com cdninstagram.com instagr.am|dd3374|ffffff
+reddit|3|Reddit||reddit.com redd.it redditmedia.com redditstatic.com|ff4500|ffffff
+bluesky|3|Bluesky||bsky.app bsky.social bsky.network bsky.video|158bff|ffffff
+protonmail|3|Proton Mail||mail.proton.me protonmail.com protonmail.ch|6746f5|ffffff

@@ -458,6 +458,7 @@ impl Core {
         journal: Journal,
         latency_window: Option<usize>,
         locate: Option<crate::country::ExitProbe>,
+        routes: &crate::routes::Rules,
     ) -> R<Self> {
         if mode == Mode::Tun && !admin() {
             return Err("Для TUN откройте приложение от имени администратора");
@@ -465,6 +466,7 @@ impl Core {
         let mut core = Self::launch(exe, Some((journal, serial)), |port, ctrl, key| {
             let mut cfg = config(&profile["out"], mode, port, ctrl, key);
             prepare_endpoint(&mut cfg)?;
+            routes.apply(&mut cfg);
             if mode == Mode::Tun && locate.is_some() {
                 add_trace_route(&mut cfg, port, "tunnel");
             }

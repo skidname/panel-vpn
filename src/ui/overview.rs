@@ -162,7 +162,7 @@ impl App {
             rect.0 = shape.0;
             rect.2 = shape.2;
         } else {
-            c.rounded(
+            c.elastic(
                 rect,
                 20.,
                 if self.picker {
@@ -170,6 +170,7 @@ impl App {
                 } else {
                     mix(c.card, c.hi, self.heat(act))
                 },
+                4. * self.flex(act),
             );
         }
         let Rect(_, sy, tw, _) = rect;
@@ -286,7 +287,7 @@ impl App {
                 } else {
                     mix(c.muted, c.ink, heat)
                 };
-                c.rounded(
+                c.segment(
                     r,
                     11.,
                     if active {
@@ -294,6 +295,7 @@ impl App {
                     } else {
                         mix(c.card, c.hi, heat)
                     },
+                    if self.picker { 0. } else { self.flex(action) },
                 );
                 let mut x = left + 12.;
                 if flag {
@@ -322,7 +324,7 @@ impl App {
             if more {
                 let r = Rect(left + 3., qy - 16., 36., 32.);
                 let heat = self.heat(Act::MoreServers);
-                c.rounded(r, 11., mix(c.card, c.hi, heat));
+                c.segment(r, 11., mix(c.card, c.hi, heat), self.flex(Act::MoreServers));
                 for dx in [-5., 0., 5.] {
                     c.dot(left + 21. + dx, qy, 1.35, mix(c.muted, c.ink, heat));
                 }
@@ -472,11 +474,13 @@ impl App {
                 (shape.1 + shape.3 - top - 1.).max(0.),
             )
         } else {
+            c.menu_shadow(panel, 13., 1.);
             c.rounded(panel.shrink(-1.), 14., c.line);
             c.rounded(panel, 13., c.card);
             panel
         };
-        let search = frame.map_or(1., |f| f.reveal(0));
+        let edge = clip.1 + clip.3;
+        let search = frame.map_or(1., |f| f.row(0, y + SEARCH_HEIGHT, edge));
         self.picker_ready = self.picker && search >= 1. && clip.3 >= SEARCH_HEIGHT;
         if clip.3 <= 1. || search <= 0. {
             if !self.picker {
@@ -512,7 +516,7 @@ impl App {
                 );
             }
             let mut top = y + SEARCH_HEIGHT;
-            if count == 0 && frame.is_none_or(|f| f.reveal(1) > 0.99) {
+            if count == 0 && frame.is_none_or(|f| f.row(1, top + PICKER_ROW, edge) > 0.99) {
                 c.center(
                     "Ничего не найдено",
                     Rect(x, top, width, PICKER_ROW),
@@ -523,13 +527,15 @@ impl App {
             }
             let mut last = None;
             for (index, i) in list.into_iter().skip(offset).take(PICKER_ROWS).enumerate() {
-                let reveal = frame.map_or(1., |f| f.reveal(index + 1));
+                let starred = self.favs.contains(&i);
+                let group = favorites > 0 && last != Some(starred);
+                let row_bottom = top + PICKER_ROW + if group { GROUP_HEIGHT } else { 0. };
+                let reveal = frame.map_or(1., |f| f.row(index + 1, row_bottom, edge));
                 if reveal <= 0. {
                     break;
                 }
                 let start = top;
-                let starred = self.favs.contains(&i);
-                if favorites > 0 && last != Some(starred) {
+                if group {
                     let label = if starred {
                         "Избранное"
                     } else {
@@ -664,19 +670,27 @@ impl App {
                 color,
             );
         }
-        // Reserved for a future routing profile selector. No action or hit target yet.
         c.rounded(Rect(mid - 0.5, y - 7., 1., 14.), 0., c.line);
-        let muted = mix(c.muted, c.bg, 0.38);
+        let muted = mix(c.muted, c.ink, self.heat(Act::Routes));
         let px = mid + 18.;
         crate::chrome::icon(c, crate::chrome::Icon::Routes, px + 5., y, muted);
+        let count = self.rules.selected.len();
+        let routes = if count > 0 && self.mode == Mode::Tun {
+            format!("Маршруты · {count}")
+        } else {
+            "Маршруты".to_owned()
+        };
+        let width = c.width(&routes, 14., false).ceil() + 2.;
         c.text(
-            "Маршруты",
-            Rect(px + 19., y - 12., 94., 24.),
+            &routes,
+            Rect(px + 19., y - 12., width, 24.),
             14.,
             false,
             muted,
             0,
         );
+        self.hits
+            .push((Rect(mid + 4., y - 16., width + 40., 32.), Act::Routes));
 
         if self.choosing || frame.is_some() {
             self.mode_menu(c, layout.mode_rect(mid), mode, frame);
@@ -704,23 +718,32 @@ impl App {
             f.shell(c, shape, band);
             Rect(shape.0, y + 1., shape.2, (shape.3 - 2.).max(0.))
         } else {
+            c.menu_shadow(menu, 15., 1.);
             c.rounded(menu.shrink(-1.), 16., c.line);
             c.rounded(menu, 15., c.card);
             menu
         };
+        let edge = clip.1 + clip.3;
         c.clipped(clip, || {
             for (i, (mode, detail)) in MODES.into_iter().enumerate() {
                 let top = y + 4. + i as f32 * step;
-                let reveal = frame.map_or(1., |f| f.reveal(i));
+                let reveal = frame.map_or(1., |f| f.row(i, top + step, edge));
                 if reveal <= 0. {
                     continue;
                 }
                 let row = Rect(x + 5., top, MENU_WIDTH - 10., step);
+                let tone = |color| mix(c.card, color, reveal);
                 if self.mode == mode {
                     if band.is_none() {
-                        c.rounded(row, 10., c.hi);
+                        c.rounded(row, 10., tone(c.hi));
                     }
-                    c.check(x + MENU_WIDTH - 24., top + step * 0.5, 8., c.ink, c.bg);
+                    c.check(
+                        x + MENU_WIDTH - 24.,
+                        top + step * 0.5,
+                        8.,
+                        tone(c.ink),
+                        tone(c.bg),
+                    );
                 }
                 c.text(
                     mode.name(),
@@ -732,7 +755,7 @@ impl App {
                     ),
                     if compact { 13. } else { 14. },
                     true,
-                    c.ink,
+                    tone(c.ink),
                     0,
                 );
                 c.text(
@@ -740,7 +763,7 @@ impl App {
                     Rect(x + 16., top + step - 17., MENU_WIDTH - 56., 14.),
                     if compact { 11.5 } else { 12. },
                     false,
-                    c.muted,
+                    tone(c.muted),
                     0,
                 );
                 if reveal > 0.65 {
@@ -752,27 +775,21 @@ impl App {
                         Act::SetMode(mode),
                     ));
                 }
-                if reveal < 1. {
-                    c.rounded(
-                        row,
-                        0.,
-                        crate::paint::fade(c.card, ((1. - reveal) * 255.) as u32),
-                    );
-                }
             }
 
-            let reveal = frame.map_or(1., |f| f.reveal(MODES.len()));
+            let reveal = frame.map_or(1., |f| f.row(MODES.len(), bottom - 5., edge));
             if reveal <= 0. {
                 return;
             }
             let line = bottom - admin;
             let center = line + admin / 2.;
-            c.rounded(Rect(x + 15., line, MENU_WIDTH - 30., 1.), 0., c.line);
+            let tone = |color| mix(c.card, color, reveal);
+            c.rounded(Rect(x + 15., line, MENU_WIDTH - 30., 1.), 0., tone(c.line));
             let box_rect = Rect(x + 15., center - 8., 16., 16.);
             c.rounded(
                 box_rect,
                 4.,
-                if self.always_admin { c.ink } else { c.muted },
+                tone(if self.always_admin { c.ink } else { c.muted }),
             );
             if self.always_admin {
                 c.stroke(
@@ -782,7 +799,7 @@ impl App {
                         (x + 27., center - 3.),
                     ],
                     1.7,
-                    c.bg,
+                    tone(c.bg),
                 );
             } else {
                 c.rounded(box_rect.shrink(1.5), 3., c.card);
@@ -792,7 +809,7 @@ impl App {
                 Rect(x + 40., center - 16., MENU_WIDTH - 52., 17.),
                 13.,
                 true,
-                c.ink,
+                tone(c.ink),
                 0,
             );
             c.text(
@@ -800,7 +817,7 @@ impl App {
                 Rect(x + 40., center, MENU_WIDTH - 52., 14.),
                 if compact { 11. } else { 12. },
                 false,
-                c.muted,
+                tone(c.muted),
                 0,
             );
             if reveal > 0.65 {
@@ -809,13 +826,6 @@ impl App {
                     Rect(x + 5. - spread, line, MENU_WIDTH - 10. + 2. * spread, admin),
                     Act::AlwaysAdmin,
                 ));
-            }
-            if reveal < 1. {
-                c.rounded(
-                    Rect(x + 4., line, MENU_WIDTH - 8., admin - 1.),
-                    0.,
-                    crate::paint::fade(c.card, ((1. - reveal) * 255.) as u32),
-                );
             }
         });
         if !self.choosing {
@@ -921,8 +931,8 @@ mod tests {
             let menu = grid.mode_rect(w / 2.);
             assert!(menu.1 >= grid.options + 24.);
             assert!(menu.1 + menu.3 <= h - GAP);
-            let metrics_top = grid.metrics + if small { 68. } else { 70. };
-            assert!(menu.1 + menu.3 + 8. <= metrics_top);
+            assert!(menu.1 < grid.metrics && menu.1 + menu.3 > grid.metrics);
+            assert!(grid.metrics + 106. <= h - GAP);
         }
     }
 

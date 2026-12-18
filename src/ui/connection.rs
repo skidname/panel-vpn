@@ -190,6 +190,7 @@ impl App {
             || (self.picker && self.small)
             || self.menu_animating(0.06)
             || self.selection_animating(0.06)
+            || self.traffic_animating(0.06)
             || !(self.connecting()
                 || self.finishing(0.06)
                 || self.status_animating(0.06)
@@ -226,7 +227,11 @@ impl App {
         self.connection_header(c);
         if region.1 + region.3 > grid.connect {
             let action = overview::Layout::button(mid, grid.connect);
-            c.rounded(action.shrink(-3.), 0., c.bg);
+            c.rounded(
+                Rect(action.0 - 9., action.1 - 3., action.2 + 18., action.3 + 6.),
+                0.,
+                c.bg,
+            );
             self.draw_action(c, action);
         }
     }

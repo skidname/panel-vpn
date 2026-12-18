@@ -1,9 +1,12 @@
 mod connection;
 mod dropdown;
+mod metrics;
 mod session;
 use dropdown::Menu;
 mod overview;
 mod ping;
+mod route_page;
+pub use route_page::{RouteAction, ROUTES};
 mod settings;
 mod toolbar;
 const TAB_TIME: f32 = 0.29;
@@ -71,6 +74,8 @@ pub enum Act {
     Filter(bool),
     Main,
     Mode,
+    Routes,
+    Route(RouteAction),
     SetMode(Mode),
     AlwaysAdmin,
     Search,
@@ -109,6 +114,7 @@ pub struct App {
     pub hover: Option<Act>,
     previous: Option<Act>,
     hover_at: Instant,
+    hover_start: [f32; 2],
     tab_from: Rect,
     tab_at: Instant,
     pub motion: bool,
@@ -125,6 +131,8 @@ pub struct App {
     updates: Updates,
     notified_version: String,
     pub flags: Option<Flags>,
+    rules: crate::routes::Rules,
+    editor: route_page::Editor,
     countries: Countries,
     filter: bool,
     query: String,
@@ -147,6 +155,7 @@ pub struct App {
     pings: ping::Pings,
     test_failed: bool,
     history: VecDeque<[Option<f32>; 3]>,
+    traffic_at: Option<Instant>,
     rate: [Option<f32>; 3],
     metric: usize,
     range: usize,
@@ -201,6 +210,7 @@ impl App {
             hover: None,
             previous: None,
             hover_at: Instant::now() - Duration::from_secs(2),
+            hover_start: [0.; 2],
             tab_from: Rect::default(),
             tab_at: Instant::now() - Duration::from_secs(2),
             motion: false,
@@ -208,6 +218,8 @@ impl App {
             hits: vec![],
             countries: Countries::new(&data),
             flags: None,
+            rules: crate::routes::Rules::from_json(&prefs["routes"]),
+            editor: route_page::Editor::default(),
             data,
             selected,
             selection: None,
@@ -239,6 +251,7 @@ impl App {
             pings: ping::Pings::default(),
             test_failed: false,
             history: VecDeque::with_capacity(901),
+            traffic_at: None,
             rate: [None; 3],
             metric: 0,
             range: 0,
@@ -271,10 +284,12 @@ impl App {
     }
     pub fn header_only(&self) -> bool {
         !self.in_transition()
+            && !self.route_animating(0.06)
             && !self.menu_animating(0.06)
             && !self.status_animating(0.06)
             && !self.clock_animating(0.06)
             && !self.selection_animating(0.06)
+            && !self.traffic_animating(0.06)
             && !self.progress_animating()
             && self.hover.iter().chain(self.previous.iter()).all(|a| {
                 matches!(
@@ -296,10 +311,12 @@ impl App {
     pub fn animating(&self) -> bool {
         self.motion
             && (self.in_transition()
+                || self.route_animating(0.)
                 || self.menu_animating(0.)
                 || self.status_animating(0.)
                 || self.clock_animating(0.)
                 || self.selection_animating(0.)
+                || self.traffic_animating(0.)
                 || self.progress_animating()
                 || self.hover_at.elapsed().as_millis() < 140
                 || self.tab_from.2 > 0. && self.tab_at.elapsed().as_secs_f32() < TAB_TIME
@@ -313,19 +330,17 @@ impl App {
             return;
         }
         self.hover_menu(next);
-        let plain = |a| {
-            matches!(
-                a,
-                Some(
-                    Act::Mode
-                        | Act::Exit
-                        | Act::AlwaysAdmin
-                        | Act::Tray
-                        | Act::AutoUpdates
-                        | Act::Experimental
-                        | Act::SetMode(_)
-                )
-            )
+        // Reverse from what is on screen when crossing a control quickly.
+        self.hover_start = [
+            next.map_or(0., |a| self.heat(a)),
+            self.hover.map_or(0., |a| self.heat(a)),
+        ];
+        let plain = |a| match a {
+            Some(Act::Mode | Act::Exit | Act::SetMode(_)) => true,
+            Some(Act::AlwaysAdmin | Act::Tray | Act::AutoUpdates | Act::Experimental) => {
+                self.page != 4 || !self.experimental
+            }
+            _ => false,
         };
         let list_item = matches!(
             next,
@@ -353,12 +368,49 @@ impl App {
         };
         let t = t * t * (3. - 2. * t);
         if self.hover == Some(act) {
-            t
+            self.hover_start[0] + (1. - self.hover_start[0]) * t
         } else if self.previous == Some(act) {
-            1. - t
+            self.hover_start[1] * (1. - t)
         } else {
             0.
         }
+    }
+    fn flex(&self, act: Act) -> f32 {
+        if !self.motion || !self.experimental {
+            return 0.;
+        }
+        let related = match act {
+            Act::Choose(i) => self.heat(Act::Star(i)),
+            Act::Search => self.heat(Act::Clear),
+            _ => 0.,
+        };
+        (self.heat(act) + related).min(1.)
+    }
+    // Interpolate one highlight while the labels and hit areas stay put.
+    fn sweep(&self, c: &Canvas, cells: &[(Act, Rect)], selected: Act) {
+        let (mut weight, mut left, mut width, mut visible) = (0., 0., 0., 0.);
+        for &(act, r) in cells {
+            let t = self.flex(act);
+            weight += t;
+            left += t * r.0;
+            width += t * r.2;
+            if act != selected {
+                visible += t;
+            }
+        }
+        if visible <= 0.001 {
+            return;
+        }
+        let cell = cells[0].1;
+        let rect = Rect(left / weight, cell.1, width / weight, cell.3);
+        let t = visible.min(1.);
+        let bend = dropdown::reach(t / weight);
+        c.elastic(
+            rect.shrink(2. - t),
+            10.,
+            crate::paint::fade(c.hi, (210. * t) as u32),
+            3. * t * bend,
+        );
     }
     fn tab_rect(&self, id: usize) -> Rect {
         if id == 4 {
@@ -401,7 +453,9 @@ impl App {
             };
             c.center(s, r, self.responsive(13., 15.), true, col);
             if register {
-                self.hits.push((r, Act::Tab(i)));
+                let gap = self.responsive(2., 1.);
+                self.hits
+                    .push((Rect(r.0 - gap, r.1, r.2 + gap * 2., r.3), Act::Tab(i)));
             }
         }
     }
@@ -415,10 +469,10 @@ impl App {
         let country = self.countries.get(i);
         if let (Some(flags), Some(country)) = (&self.flags, country) {
             if let Some((old, age)) = self.flag_motion(i, r > 10.) {
-                flags.wave(c, country.tile, old, (x, y), r, age);
+                flags.wave(c, country.tile, old, (x, y), r.min(10.), age);
                 return;
             }
-            flags.draw(c, country.tile, x, y, r);
+            flags.draw(c, country.tile, x, y, r.min(10.));
             return;
         }
         c.dot(x, y, r, bg);
@@ -471,6 +525,7 @@ impl App {
                 "close_to_tray": self.close_to_tray,
                 "auto_updates":self.updates.automatic,
                 "experimental_animations": self.experimental,
+                "routes": self.rules.json(),
                 "dismissed_version":self.updates.dismissed,
                 "mode": match self.mode {Mode::Tun=>"tun",Mode::Proxy=>"proxy",Mode::Local=>"local"}
             }),
@@ -481,7 +536,7 @@ impl App {
         result.is_ok()
     }
     pub fn searching(&self) -> bool {
-        self.page == 1 || self.picker
+        self.page == 1 || self.picker || self.page == ROUTES && !self.route_popup()
     }
     pub unsafe fn update_edit(&mut self) {
         if self.edit.is_null() {
@@ -512,7 +567,13 @@ impl App {
             SendMessageW(
                 self.edit,
                 EM_SETLIMITTEXT,
-                if self.page == 3 { 65536 } else { 256 },
+                if self.page == 3 {
+                    65536
+                } else if self.adding_route() {
+                    32768
+                } else {
+                    256
+                },
                 0,
             );
             let Rect(x, y, w, h) = self.edit_rect();
@@ -570,6 +631,8 @@ impl App {
         if self.picker {
             let r = self.picker_rect();
             Rect(r.0 + 2., r.1 + 2., r.2 - 4., 37.)
+        } else if self.page == ROUTES {
+            self.route_field()
         } else if self.page == 3 {
             let f = (w - 56.).min(590.);
             Rect((w - f) / 2., self.responsive(238., 247.), f, 54.)
@@ -599,6 +662,9 @@ impl App {
         }
         if !self.guard && self.searching() {
             self.query = self.read_edit();
+            if self.page == ROUTES {
+                self.notice.clear();
+            }
             self.offset = 0
         }
     }
@@ -616,7 +682,7 @@ impl App {
         let switched = self.page != p;
         self.popup = None;
         if switched {
-            self.tab_from = if self.page != 3 && p != 3 {
+            self.tab_from = if !matches!(self.page, 3 | ROUTES) && !matches!(p, 3 | ROUTES) {
                 self.indicator()
             } else {
                 Rect::default()
@@ -644,6 +710,7 @@ impl App {
         self.serial = self.serial.wrapping_add(1);
         self.progress = None;
         self.history.clear();
+        self.traffic_at = None;
         self.delay = None;
         self.test_failed = false;
         self.rate = [None; 3];
@@ -687,6 +754,7 @@ impl App {
         }
         let p = self.items()[self.selected].clone();
         let locate = self.countries.probe(self.selected);
+        let routes = self.rules.clone();
         self.busy = true;
         self.reset();
         self.progress = Some(connection::Progress::new());
@@ -708,6 +776,7 @@ impl App {
                     journal,
                     Some(hwnd),
                     locate,
+                    &routes,
                 )
             });
             let _ = events.send(Event::Started(result));
@@ -860,7 +929,14 @@ impl App {
                         self.history.pop_front();
                     }
                     self.history.push_back([self.rate[0], self.rate[1], None]);
-                    change |= self.page == 2;
+                    let moving = self
+                        .history
+                        .iter()
+                        .rev()
+                        .take(metrics::COLUMNS + 1)
+                        .any(|sample| sample[..2] != self.rate[..2]);
+                    self.traffic_at = moving.then(Instant::now);
+                    change |= self.page == 0 || self.page == 2;
                 }
                 Sample::Latency(n, delay) if n == self.serial => {
                     self.countries
@@ -918,6 +994,8 @@ impl App {
             self.choosing = false;
         }
         match a {
+            Act::Routes => self.open_routes(),
+            Act::Route(action) => self.route_action(action),
             Act::Settings | Act::UpdateDetails => {
                 self.notice.clear();
                 self.goto(if self.page == 4 { 0 } else { 4 });
@@ -990,13 +1068,14 @@ impl App {
                 }
             }
             Act::Compact => {
+                self.close_route_popup();
                 if self.picker {
                     self.goto(0);
                 }
                 self.small = !self.small;
                 self.tab_from = Rect::default();
                 self.remember();
-                if self.page == 1 {
+                if matches!(self.page, 1 | ROUTES) {
                     self.offset = 0;
                 }
                 unsafe {
@@ -1115,6 +1194,7 @@ impl App {
                 self.offset = 0;
                 SetFocus(self.edit);
             },
+            Act::Cancel if self.page == ROUTES => self.route_action(RouteAction::Back),
             Act::Cancel => {
                 self.notice.clear();
                 self.goto(0)
@@ -1219,6 +1299,10 @@ impl App {
         }
     }
     pub fn scroll(&mut self, d: i32) {
+        if self.page == ROUTES {
+            self.scroll_routes(d);
+            return;
+        }
         if !self.searching() {
             return;
         }
@@ -1245,6 +1329,17 @@ impl App {
         sz: f32,
     ) {
         if !active && !primary {
+            if matches!(a, Act::Range(_)) {
+                let t = self.flex(a);
+                if t > 0. {
+                    c.elastic(
+                        r.shrink(2.),
+                        15.,
+                        crate::paint::fade(c.card, (t * 255.) as u32),
+                        2. * t,
+                    );
+                }
+            }
             c.center(title, r, sz, false, c.muted);
             self.hits.push((r, a));
             return;
@@ -1258,8 +1353,32 @@ impl App {
         if self.press == Some(a) {
             bg = mix(bg, if primary { c.bg } else { c.ink }, 0.12);
         }
-        c.rounded(r, r.3 / 2., bg);
-        c.center(title, r, sz, true, if primary { c.bg } else { c.ink });
+        let amount = self.flex(a);
+        let reach = if matches!(a, Act::Range(_)) { 0.75 } else { 3. };
+        c.elastic(r, r.3 / 2., bg, reach * amount);
+        let color = if primary { c.bg } else { c.ink };
+        let icon = match a {
+            Act::Ping => Some(crate::chrome::Icon::Ping),
+            Act::Refresh => Some(crate::chrome::Icon::Refresh),
+            Act::Import => Some(crate::chrome::Icon::Import),
+            _ => None,
+        };
+        if let Some(icon) = icon {
+            let gap = self.responsive(4., 6.);
+            let width = c.width(title, sz, true).ceil();
+            let left = r.0 + (r.2 - width - gap - 16.) * 0.5;
+            crate::chrome::icon(c, icon, left + 8., r.1 + r.3 * 0.5, color);
+            c.text(
+                title,
+                Rect(left + 16. + gap, r.1, width + 1., r.3),
+                sz,
+                true,
+                color,
+                0,
+            );
+        } else {
+            c.center(title, r, sz, true, color);
+        }
         self.hits.push((r, a));
     }
     pub fn draw(&mut self, c: &Canvas) {
@@ -1330,10 +1449,7 @@ impl App {
                 } else if self.updates.banner().is_some() {
                     self.update_banner(c, (note_y + layout.metrics) * 0.5);
                 }
-                let squeeze = mode_frame.map_or(if self.choosing { 1. } else { 0. }, |f| {
-                    f.height.clamp(0., 1.)
-                });
-                self.metrics(c, layout.metrics, squeeze);
+                self.metrics(c, layout.metrics);
                 self.mode_controls(c, layout, mode_frame);
                 if self.picker || popup.is_some() {
                     self.server_picker(c, popup);
@@ -1342,143 +1458,11 @@ impl App {
             1 => self.server_page(c),
             2 => self.stats(c),
             4 => self.settings(c),
+            ROUTES => self.routes_page(c),
             _ => self.import_page(c),
         }
     }
-    fn metrics(&mut self, c: &Canvas, y: f32, squeeze: f32) {
-        // Keep the bottom edge anchored while the mode list opens above it.
-        let height = 106. - squeeze * if self.small { 68. } else { 70. };
-        let y = y + 106. - height;
-        let w = self.size().0;
-        let pad = self.responsive(16., 28.);
-        let gap = self.responsive(8., 16.);
-        let move_text = ((self.expansion() - 0.12) / 0.70).clamp(0., 1.);
-        let cw = (w - 2. * pad - 2. * gap) / 3.;
-        for (n, title) in ["Загрузка", "Отдача", "Задержка"].into_iter().enumerate()
-        {
-            let x = pad + n as f32 * (cw + gap);
-            let r = Rect(x, y, cw, height);
-            let a = Act::Metric(n);
-            if self.page == 2 && self.metric == n {
-                c.rounded(r, 18., c.ink)
-            }
-            c.rounded(
-                if self.page == 2 && self.metric == n {
-                    r.shrink(1.5)
-                } else {
-                    r
-                },
-                17.,
-                mix(c.card, c.hi, self.heat(a)),
-            );
-            let v = fmt(self.rate[n], n);
-            let unit = if n == 2 { "мс" } else { "Мбит/с" };
-            // Use one copy of each label, moving the unit to the right
-            // only after the value has moved out of its way.
-            let k = move_text;
-            let compact = |a: f32, b: f32| a + (b - a) * squeeze;
-            let number_size = compact(23. + 4. * k, if self.small { 13. } else { 15. });
-            let unit_size = compact(12. + k, if self.small { 11. } else { 12. });
-            let pack = c.width(&v, number_size, true) + 5. + c.width(unit, unit_size, false);
-            let value_x = if self.small {
-                (cw - pack) / 2.
-            } else {
-                cw - pack - 18.
-            };
-            let width = c.width(&v, number_size, true);
-            let line = |s: &str,
-                        sz: f32,
-                        bold: bool,
-                        ink: u32,
-                        from_y: f32,
-                        to_y: f32,
-                        left: f32,
-                        shift: f32,
-                        target: (f32, f32)| {
-                let tw = c.width(s, sz, bold);
-                let from = (cw - tw) * 0.5;
-                let tx = x + compact(from + (left - from) * k, target.0);
-                let ty = y + compact(from_y + (to_y - from_y) * shift, target.1);
-                c.text(s, Rect(tx, ty - 21., tw + 2., 42.), sz, bold, ink, 0);
-            };
-            let label_size = compact(13. + k, if self.small { 11. } else { 13. });
-            let label = if self.small {
-                ((cw - c.width(title, label_size, false)) / 2., 10.)
-            } else {
-                (18., 18.)
-            };
-            let number_y = if self.small { 26. } else { 18. };
-            line(title, label_size, false, c.muted, 19.5, 29.5, 44., k, label);
-            line(
-                &v,
-                number_size,
-                true,
-                c.ink,
-                49.,
-                64.5,
-                18.,
-                k * k,
-                (value_x, number_y),
-            );
-            line(
-                unit,
-                unit_size,
-                false,
-                c.muted,
-                79.5,
-                68.,
-                26. + width,
-                k * k,
-                (value_x + width + 5., number_y),
-            );
-            if k >= 1. && squeeze < 0.01 {
-                let tx = x + 27.;
-                let ty = y + 30.;
-                if n == 2 {
-                    c.stroke(
-                        &[
-                            (tx - 8., ty),
-                            (tx - 4., ty),
-                            (tx - 2., ty - 7.),
-                            (tx + 2., ty + 7.),
-                            (tx + 5., ty),
-                            (tx + 9., ty),
-                        ],
-                        1.5,
-                        c.ink,
-                    )
-                } else {
-                    let d = if n == 0 { 1. } else { -1. };
-                    c.stroke(&[(tx, ty - 7. * d), (tx, ty + 5. * d)], 1.6, c.ink);
-                    c.stroke(
-                        &[(tx - 5., ty), (tx, ty + 5. * d), (tx + 5., ty)],
-                        1.6,
-                        c.ink,
-                    )
-                }
-                if n == 2 && self.delay.is_some() {
-                    c.center(
-                        "Через VPN",
-                        Rect(x + cw - 120., y + 50., 107., 25.),
-                        12.,
-                        false,
-                        c.muted,
-                    );
-                } else {
-                    let mut samples = self
-                        .history
-                        .iter()
-                        .rev()
-                        .take(40)
-                        .map(|p| p[n])
-                        .collect::<Vec<_>>();
-                    samples.reverse();
-                    c.graph(Rect(x + cw - 119., y + 38., 99., 47.), &samples, false);
-                }
-            }
-            self.hits.push((r, a))
-        }
-    }
+
     fn stats(&mut self, c: &Canvas) {
         let (w, h) = self.size();
         c.text(
@@ -1502,7 +1486,7 @@ impl App {
                 );
             }
         }
-        self.metrics(c, 150., 0.);
+        self.metrics(c, 150.);
         let r = Rect(27., 278., w - 54., h - 302.);
         c.rounded(r, 18., c.card);
         let n = self.metric;
@@ -1549,16 +1533,18 @@ impl App {
         };
         let label = ["Загрузка, Мбит/с", "Отдача, Мбит/с", "Задержка, мс"][n];
         c.text(label, Rect(42., r.1 + 15., 155., 25.), 14., true, c.ink, 0);
-        c.text(
-            &format!("Среднее   {}", fmt(avg, n)),
-            Rect(w - 217., r.1 + 15., 172., 25.),
-            13.,
-            false,
-            c.muted,
-            2,
-        );
+        if let Some(avg) = avg {
+            c.text(
+                &format!("Среднее   {}", speed(avg)),
+                Rect(w - 217., r.1 + 15., 172., 25.),
+                13.,
+                false,
+                c.muted,
+                2,
+            );
+        }
         let age = vals.len().saturating_sub(1);
-        c.graph(Rect(49., r.1 + 60., w - 98., r.3 - 111.), &vals, true);
+        c.graph(Rect(49., r.1 + 60., w - 98., r.3 - 111.), &vals);
         let left = format!("{} с назад", age);
         c.text(&left, Rect(43., h - 64., 211., 26.), 13., false, c.muted, 0);
         c.text(
@@ -1573,10 +1559,21 @@ impl App {
 
     fn field(&mut self, c: &Canvas) {
         let r = self.edit_rect();
-        c.rounded(r, 13., c.card);
-        if self.searching() {
-            if self.edit_clipped || self.picker && !self.picker_focus && !self.picker_edit_shown() {
-                let hint = if self.small || self.picker {
+        let t = self.flex(Act::Search);
+        if !self.picker {
+            if t > 0. {
+                c.elastic(r.shrink(-1.), 14., mix(c.bg, c.line, t), t * 4.);
+            }
+            c.elastic(r, 13., c.card, t * 4.);
+        }
+        if self.searching() || self.page == ROUTES {
+            if self.edit_clipped
+                || self.picker && !self.picker_focus && !self.picker_edit_shown()
+                || self.page == ROUTES && (self.route_popup() || self.edit.is_null())
+            {
+                let hint = if self.adding_route() {
+                    "PID, путь к EXE или домен"
+                } else if self.small || self.picker || self.page == ROUTES {
                     "Поиск"
                 } else {
                     "Поиск по названию или стране"
@@ -1599,8 +1596,9 @@ impl App {
                 );
             }
             let (x, y) = (r.0 + 19., r.1 + r.3 * 0.5);
-            c.arc(x - 1., y - 1., 5.8, 0., 360., 1.6, c.muted);
-            c.stroke(&[(x + 3., y + 3.), (x + 7., y + 7.)], 1.6, c.muted);
+            let icon = mix(c.muted, c.ink, t);
+            c.arc(x - 1., y - 1., 5.8, 0., 360., 1.6, icon);
+            c.stroke(&[(x + 3., y + 3.), (x + 7., y + 7.)], 1.6, icon);
             self.hits.push((r, Act::Search));
             if self.query.is_empty() {
                 return;
@@ -1638,21 +1636,24 @@ impl App {
         let (y, h, bw, size) = (
             self.responsive(93., 95.),
             self.responsive(30., 32.),
-            self.responsive(82., 90.),
-            self.responsive(12.5, 13.),
+            self.responsive(88., 106.),
+            self.responsive(12., 13.),
         );
         c.text(
             "Серверы",
-            Rect(pad, y - 1., 146., h),
+            Rect(pad, y - 1., self.responsive(106., 146.), h),
             self.responsive(22., 27.),
             true,
             c.ink,
             0,
         );
         let refresh = self.data["source"].as_str().is_some_and(|s| !s.is_empty());
+        let refresh_width = self.responsive(98., 116.);
+        let gap = self.responsive(8., 10.);
+        let edge = right - bw - gap;
         if self.count() > 0 {
-            let width = self.responsive(58., 64.);
-            let edge = right - if refresh { 2. * (bw + 8.) } else { bw + 8. };
+            let width = self.responsive(74., 88.);
+            let edge = edge - if refresh { refresh_width + gap } else { 0. };
             let text = if self.pings.checking() {
                 "Пинг…"
             } else {
@@ -1671,7 +1672,7 @@ impl App {
         if refresh {
             self.button(
                 c,
-                Rect(right - bw * 2. - 8., y, bw, h),
+                Rect(edge - refresh_width, y, refresh_width, h),
                 Act::Refresh,
                 "Обновить",
                 true,
@@ -1692,6 +1693,20 @@ impl App {
         let widths = [self.responsive(67., 88.), self.responsive(115., 148.)];
         let track = Rect(pad, y, widths[0] + widths[1] + 6., h);
         c.rounded(track, 13., c.card);
+        let elastic = self.motion && self.experimental;
+        if elastic {
+            let cells = [
+                (
+                    Act::Filter(false),
+                    Rect(pad + 3., y + 2., widths[0], h - 4.),
+                ),
+                (
+                    Act::Filter(true),
+                    Rect(pad + 3. + widths[0], y + 2., widths[1], h - 4.),
+                ),
+            ];
+            self.sweep(c, &cells, Act::Filter(self.filter));
+        }
         let mut x = pad + 3.;
         for (i, (label, count)) in [("Все", self.count()), ("Избранное", self.favs.len())]
             .into_iter()
@@ -1700,10 +1715,18 @@ impl App {
             let act = Act::Filter(i == 1);
             let active = self.filter == (i == 1);
             let rect = Rect(x, y + 3., widths[i], h - 6.);
+            let t = self.flex(act);
             if active {
-                c.rounded(rect, 10., c.line);
-                c.rounded(rect.shrink(1.), 9., if c.bg > c.ink { c.bg } else { c.hi });
-            } else {
+                c.segment(rect, 10., c.line, t);
+                let fill = if c.bg > c.ink {
+                    c.bg
+                } else if elastic {
+                    mix(c.hi, c.ink, 0.065)
+                } else {
+                    c.hi
+                };
+                c.segment(rect.shrink(1.), 9., fill, t);
+            } else if !elastic {
                 c.rounded(rect, 10., mix(c.card, c.hi, self.heat(act)));
             }
             let count = count.to_string();
@@ -1783,7 +1806,7 @@ impl App {
             let active = i == self.selected;
             let heat = self.heat(Act::Choose(i)).max(self.heat(Act::Star(i)));
             let card = mix(c.card, c.hi, if active { 1. } else { heat });
-            c.rounded(r, 12., card);
+            c.elastic(r, 12., card, 4. * self.flex(Act::Choose(i)));
             self.badge(c, i, (x + 22., mid), 10., c.bg, c.muted);
             let reading = self
                 .pings
@@ -2016,11 +2039,11 @@ impl App {
         );
     }
 }
-fn fmt(v: Option<f32>, n: usize) -> String {
-    match v {
-        Some(f) if n == 2 || f > 999. => format!("{f:.0}"),
-        Some(f) => format!("{f:.1}").replace('.', ","),
-        None => "—".into(),
+fn speed(v: f32) -> String {
+    if v > 999. {
+        format!("{v:.0}")
+    } else {
+        format!("{v:.1}").replace('.', ",")
     }
 }
 
@@ -2104,6 +2127,35 @@ mod tests {
         assert_eq!(a.visible(), [1]);
         a.query.clear();
         assert_eq!(a.visible(), [1, 2]);
+    }
+
+    #[test]
+    fn elastic_hover_reverses_without_jumping_and_respects_motion_settings() {
+        let mut a = App::new();
+        a.motion = true;
+        a.experimental = true;
+        for act in [
+            Act::Import,
+            Act::Main,
+            Act::Filter(true),
+            Act::Search,
+            Act::Ping,
+        ] {
+            a.change_hover(Some(act));
+            a.hover_at = Instant::now() - Duration::from_millis(70);
+            a.change_hover(None);
+            assert!((a.hover_start[1] - 0.5).abs() < 0.08);
+            a.change_hover(Some(act));
+            a.hover_at = Instant::now() - Duration::from_secs(1);
+            assert_eq!(a.flex(act), 1.);
+            a.experimental = false;
+            assert_eq!(a.flex(act), 0.);
+            a.experimental = true;
+            a.motion = false;
+            assert_eq!(a.flex(act), 0.);
+            a.motion = true;
+            a.change_hover(None);
+        }
     }
 
     #[test]

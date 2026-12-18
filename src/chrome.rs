@@ -21,6 +21,20 @@ pub enum Icon {
     Pause,
     Resume,
     Clear,
+    Ping,
+    Refresh,
+    Import,
+    Tray,
+    Admin,
+    Updates,
+    Motion,
+    Version,
+    History,
+    Globe,
+    Chat,
+    Apps,
+    Folder,
+    Selected,
 }
 
 pub fn caption_rect(width: f32, close: bool) -> Rect {
@@ -63,7 +77,8 @@ const fn pixels_before(size: usize) -> usize {
     (size - 1) * size * (2 * size - 1) / 6
 }
 const STRIDE: usize = pixels_before(MAX_PX + 1) - pixels_before(MIN_PX);
-const MASKS: &[u8; STRIDE * (Icon::Clear as usize + 1)] = include_bytes!("../assets/controls.bin");
+const MASKS: &[u8; STRIDE * (Icon::Selected as usize + 1)] =
+    include_bytes!("../assets/controls.bin");
 
 fn mask(kind: Icon, scale: f32) -> (usize, &'static [u8]) {
     let dp = if matches!(kind, Icon::Close | Icon::Minimize) {
@@ -88,7 +103,7 @@ mod tests {
         use Icon::*;
         for kind in [
             Close, Minimize, Expand, Shrink, Terminal, Moon, Sun, Settings, Routes, Pause, Resume,
-            Clear,
+            Clear, Ping, Refresh, Import, Tray, Admin, Updates, Motion, Version, History,
         ] {
             let width = if matches!(kind, Close | Minimize) {
                 8.
