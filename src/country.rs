@@ -231,12 +231,11 @@ pub struct ExitProbe {
 }
 
 impl ExitProbe {
-    pub fn check(&self, port: u16) {
-        if let Ok(body) = profiles::exit_trace(port) {
-            if let Some(country) = trace_country(&body) {
-                let _ = self.sender.send((self.index, country));
-            }
-        }
+    pub fn check(&self, port: u16) -> bool {
+        profiles::exit_trace(port)
+            .ok()
+            .and_then(|body| trace_country(&body))
+            .is_some_and(|country| self.sender.send((self.index, country)).is_ok())
     }
 }
 
@@ -267,7 +266,13 @@ impl Countries {
                 .as_str()
                 .unwrap_or_default()
                 .trim_matches(['[', ']']);
-            let country = detect(p, host);
+            // The entrance IP can belong to a different country than the exit.
+            // Wine's DNS cache is not a trusted source of exit information.
+            let country = if cfg!(feature = "arch-desktop") {
+                declared(p)
+            } else {
+                detect(p, host)
+            };
             let key = (!host.is_empty() && declared(p).is_none()).then(|| profile_key(p));
             if let Some(k) = &key {
                 let entry = &cache[k];
@@ -280,7 +285,8 @@ impl Countries {
                     }
                 }
             }
-            if country.is_none()
+            if !cfg!(feature = "arch-desktop")
+                && country.is_none()
                 && !key.as_ref().is_some_and(|k| exits.contains_key(k))
                 && host.len() <= 253
                 && host.contains('.')
@@ -324,6 +330,16 @@ impl Countries {
             .map(|(c, _)| *c)
             .or(self.items[i])
     }
+    pub fn on_connect(&self, i: usize) -> Option<ExitProbe> {
+        if cfg!(feature = "arch-desktop") {
+            self.keys.get(i)?.as_ref()?;
+            return Some(ExitProbe {
+                index: i,
+                sender: self.exit_tx.clone(),
+            });
+        }
+        self.probe(i)
+    }
     pub fn probe(&self, i: usize) -> Option<ExitProbe> {
         let key = self.keys.get(i)?.as_ref()?;
         if self
@@ -350,7 +366,7 @@ impl Countries {
     }
 
     pub fn retry(&self, i: usize, profile: &Value) {
-        if self.get(i).is_some() {
+        if cfg!(feature = "arch-desktop") || self.get(i).is_some() {
             return;
         }
         let Some(host) = profile["out"]["server"].as_str() else {
@@ -400,6 +416,27 @@ impl Country {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[cfg(feature = "arch-desktop")]
+    #[test]
+    fn arch_uses_the_exit_instead_of_the_entrance_and_refreshes_on_connect() {
+        let a = json!({"label":"reality-skidname","out":{"server":"8.8.8.8","server_port":443}});
+        let data = json!({"profiles":[a,{"label":"Berlin","out":{"server":"8.8.8.8"}}]});
+        let time = now();
+        let initial = Countries::from_cache(&data, &Value::Null, time);
+        assert!(initial.get(0).is_none());
+        assert_eq!(initial.get(1).unwrap().code, "DE");
+        assert!(initial.on_connect(1).is_none());
+        let mut cached = json!({});
+        cached[profile_key(&a)] = json!({"code":"DE","time":time});
+        let known = Countries::from_cache(&data, &cached, time);
+        assert_eq!(known.get(0).unwrap().code, "DE");
+        assert!(known.probe(0).is_none());
+        assert!(known.on_connect(0).is_some());
+        assert!(Countries::from_cache(&data, &cached, time + 7 * DAY)
+            .get(0)
+            .is_none());
+    }
+    #[cfg(not(feature = "arch-desktop"))]
     #[test]
     fn exit_matches_profile_after_reorder_and_expires() {
         let a = json!({"label":"socket","out":{"server":"8.8.8.8","server_port":443}});

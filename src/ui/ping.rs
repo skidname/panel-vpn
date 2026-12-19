@@ -47,8 +47,10 @@ fn batch(
                     if tx.send((*profile, delay)).is_err() {
                         return false;
                     }
-                    if let (Some(probe), Some(port), Some(_)) = (probe, port, delay) {
-                        probe.check(port);
+                    if let (Some(probe), Some(port)) = (probe, port) {
+                        if delay.is_some() || cfg!(feature = "arch-desktop") {
+                            probe.check(port);
+                        }
                     }
                     true
                 }));

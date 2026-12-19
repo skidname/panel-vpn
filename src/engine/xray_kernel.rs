@@ -12,6 +12,11 @@ impl Kernel {
         }
     }
     pub fn effective(self, o: &Value) -> Self {
+        if o["type"] == "vless"
+            && (o["transport"]["type"] == "xhttp" || o["encryption"].is_string())
+        {
+            return Self::Xray;
+        }
         if self == Self::Xray
             && matches!(
                 o["type"].as_str(),

@@ -40,6 +40,35 @@ fn profile(index: usize, tag: &str, mut out: Value) -> Value {
     out["tag"] = json!("tunnel");
     json!({"label":if title.is_empty(){format!("Сервер {}",index+1)}else{title},"out":out})
 }
+// Additional Xray-only fields are retained in the profile and removed
+// from the sing-box configuration when building the local bridge.
+fn encryption(value: &str) -> Option<Option<&str>> {
+    if matches!(value, "" | "none") {
+        return Some(None);
+    }
+    if !EXTENDED_VLESS
+        || value.len() > 4096
+        || !value.starts_with("mlkem768x25519plus.")
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-+/=".contains(&b))
+    {
+        return None;
+    }
+    Some(Some(value))
+}
+fn xhttp(host: &str, path: &str, mode: &str) -> Option<Value> {
+    let mode = if mode.is_empty() { "auto" } else { mode };
+    if !EXTENDED_VLESS
+        || !matches!(mode, "auto" | "packet-up" | "stream-up" | "stream-one")
+        || host.len() > 255
+        || path.len() > 4096
+        || host.chars().chain(path.chars()).any(char::is_control)
+    {
+        return None;
+    }
+    Some(json!({"type":"xhttp","host":host,"path":if path.is_empty(){"/"}else{path},"mode":mode}))
+}
 fn transport(t: &str, host: &str, path: &str, service: &str) -> Option<Option<Value>> {
     Some(match t {
         "" | "tcp" | "raw" | "none" => None,
@@ -134,8 +163,11 @@ fn parse_uri(s: &str, i: usize) -> Option<Value> {
     let mut out = json!({"type":protocol,"server":host,"server_port":port});
     match protocol {
         "vless" => {
-            if username.is_empty() || !matches!(q("encryption"), "" | "none") {
+            if username.is_empty() {
                 return None;
+            }
+            if let Some(value) = encryption(q("encryption"))? {
+                out["encryption"] = json!(value);
             }
             out["uuid"] = json!(username);
             if !q("flow").is_empty() {
@@ -193,7 +225,12 @@ fn parse_uri(s: &str, i: usize) -> Option<Value> {
         _ => return None,
     }
     if matches!(protocol, "vless" | "trojan") {
-        if let Some(tx) = transport(q("type"), q("host"), q("path"), q("serviceName"))? {
+        if protocol == "vless" && q("type") == "xhttp" {
+            if !q("extra").is_empty() {
+                return None;
+            }
+            out["transport"] = xhttp(q("host"), q("path"), q("mode"))?;
+        } else if let Some(tx) = transport(q("type"), q("host"), q("path"), q("serviceName"))? {
             out["transport"] = tx
         }
     }
@@ -290,6 +327,11 @@ fn json_profile(v: &Value, i: usize) -> Option<Value> {
             out[field] = json!(s)
         }
     }
+    if kind == "vless" && EXTENDED_VLESS {
+        if let Some(value) = encryption(v["encryption"].as_str().unwrap_or(""))? {
+            out["encryption"] = json!(value);
+        }
+    }
     if kind == "vmess" {
         if let Some(n) = v["alter_id"].as_u64() {
             out["alter_id"] = json!(n)
@@ -328,7 +370,16 @@ fn json_profile(v: &Value, i: usize) -> Option<Value> {
         let host = &tx["headers"]["Host"];
         let host = if host.is_null() { &tx["host"] } else { host };
         let host = host.as_str().or_else(|| host[0].as_str()).unwrap_or("");
-        if let Some(t) = transport(
+        if kind == "vless" && tx["type"] == "xhttp" {
+            if tx.get("extra").is_some() {
+                return None;
+            }
+            out["transport"] = xhttp(
+                host,
+                tx["path"].as_str().unwrap_or("/"),
+                tx["mode"].as_str().unwrap_or("auto"),
+            )?;
+        } else if let Some(t) = transport(
             tx["type"].as_str()?,
             host,
             tx["path"].as_str().unwrap_or(""),

@@ -1,19 +1,23 @@
 # Build from a checkout of the Panel repository (cd arch && makepkg -si).
 pkgname=panel-vpn
-pkgver=1.7.2beta2
+pkgver=1.7.2beta3
 pkgrel=1
 pkgdesc="Panel VPN desktop client for Wayland and X11"
 arch=('x86_64')
 url="https://github.com/skidname/panel-vpn"
-license=('LicenseRef-Panel')
+license=('LicenseRef-Panel' 'MPL-2.0')
+source=('Xray-linux-64-v26.11.9.zip::https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip')
+sha256sums=('b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82')
+noextract=('Xray-linux-64-v26.11.9.zip')
 depends=('glibc' 'gcc-libs' 'python' 'wine' 'xorg-xwayland' 'sing-box>=1.14.9' 'sing-box<1.15' 'iproute2' 'polkit' 'nftables' 'curl' 'ca-certificates')
 makedepends=('mingw-w64-gcc' 'rustup')
 optdepends=('hyprpolkitagent: graphical polkit prompt on Hyprland'
-            'xray: optional Xray core'
             'ttf-dejavu: Cyrillic font')
 options=('!debug' '!lto')
 
 build() {
+  mkdir -p "$srcdir/xray-core"
+  bsdtar -xf "$srcdir/Xray-linux-64-v26.11.9.zip" -C "$srcdir/xray-core" xray LICENSE
   CARGO_TARGET_DIR="$srcdir/desktop" cargo build --locked --release --target x86_64-pc-windows-gnu --features arch-desktop --manifest-path "$startdir/../Cargo.toml"
   CARGO_TARGET_DIR="$srcdir/target" cargo build --release --locked --manifest-path "$startdir/Cargo.toml"
 }
@@ -23,6 +27,8 @@ check() {
 }
 
 package() {
+  install -Dm755 "$srcdir/xray-core/xray" "$pkgdir/usr/lib/panel-vpn/xray"
+  install -Dm644 "$srcdir/xray-core/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/Xray-core.txt"
   install -Dm755 "$srcdir/target/release/panel-core" "$pkgdir/usr/lib/panel-vpn/panel-core"
   install -Dm644 "$srcdir/desktop/x86_64-pc-windows-gnu/release/panel.exe" "$pkgdir/usr/lib/panel-vpn/Panel.exe"
   install -Dm755 "$startdir/launcher" "$pkgdir/usr/bin/panel-vpn"

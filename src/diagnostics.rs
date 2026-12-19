@@ -285,6 +285,21 @@ impl DebugLog {
         }
         let id = conn.unwrap_or(0);
         if level.starts_with("INFO") {
+            if cfg!(feature = "arch-desktop") && msg.starts_with("outbound/") {
+                // Only record fixed route tags, never hosts, paths or profiles.
+                if let Some((prefix, _)) = msg.split_once("]: ") {
+                    let route = if prefix.ends_with("[tunnel") {
+                        Some("vpn")
+                    } else if prefix.ends_with("[direct") {
+                        Some("direct")
+                    } else {
+                        None
+                    };
+                    if let Some(route) = route {
+                        self.event(format_args!("s={serial} id={id} route.selected={route}"));
+                    }
+                }
+            }
             let stage = if msg.starts_with("network: updated default interface") {
                 Some("default_interface")
             } else if msg.starts_with("inbound/tun[") && msg.contains("started") {

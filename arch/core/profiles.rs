@@ -15,6 +15,7 @@ const PARSE: &str = "Нет поддерживаемых серверов. Пр�
 const HTTP: &str = "Не удалось загрузить подписку по HTTPS";
 const LIMIT: usize = 4 * 1024 * 1024;
 
+const EXTENDED_VLESS: bool = true;
 include!("../../src/profiles/parse.rs");
 pub fn fetch(v: &Value) -> R<Value> {
     let url = Url::parse(v["url"].as_str().ok_or(HTTP)?).map_err(|_| HTTP)?;
@@ -47,6 +48,15 @@ fn get_https(url: &Url, limit: usize) -> R<String> {
             "--globoff",
             "--proto",
             "=https",
+            // Subscription providers can require a session cookie even for
+            // a 307 to the same URL. Keep curl's jar in memory per request.
+            "--location",
+            "--proto-redir",
+            "=https",
+            "--max-redirs",
+            "4",
+            "--cookie",
+            "",
             "--max-filesize",
             &limit.to_string(),
             "--connect-timeout",

@@ -76,10 +76,19 @@ impl Controller {
         let result = serde_json::from_reader::<_, Value>(rd.take(4096)).ok()?;
         result["delay"].as_u64().filter(|ms| *ms > 0 && *ms <= 5000)
     }
+    fn web_delay(&self, tag: &str) -> Option<u64> {
+        let primary = self.check(tag, CHECK_URL);
+        #[cfg(windows)]
+        if cfg!(feature = "arch-desktop") && primary.is_none() {
+            // Same outbound, independent HTTPS target with no hostname lookup.
+            return self.check(tag, "https%3A%2F%2F1.1.1.1%2F");
+        }
+        primary
+    }
     pub fn check_profile(&self, index: usize) -> Option<u64> {
-        self.check(&format!("probe{index}"), CHECK_URL)
+        self.web_delay(&format!("probe{index}"))
     }
     pub fn delay(&self) -> Option<u64> {
-        self.check("tunnel", CHECK_URL)
+        self.web_delay("tunnel")
     }
 }

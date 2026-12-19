@@ -16,7 +16,8 @@ const START: &str = "Не удалось запустить сетевое яд�
 const FAIL: &str = START;
 const IFACE: &str = "Нет сетевого интерфейса для Xray";
 const SING: &str = "/usr/bin/sing-box";
-const XRAY: &str = "/usr/bin/xray";
+const XRAY: &str = "/usr/lib/panel-vpn/xray";
+const TUN_OUTPUT_MARK: u32 = 0x2024;
 
 #[derive(PartialEq, Copy, Clone)]
 pub enum Mode {
@@ -184,8 +185,21 @@ pub fn run(action: &str, v: &Value) -> R<Value> {
     };
     if tun {
         cfg["inbounds"][0]["auto_redirect"] = json!(true);
+        cfg["inbounds"][0]["auto_redirect_output_mark"] = json!(TUN_OUTPUT_MARK);
         cfg["inbounds"][0]["interface_name"] = json!("panel0");
         let policy = rules(&v["routes"])?;
+        // Give fragmented ClientHello/QUIC and applications that write
+        // after connect time to supply the hostname before the default rule.
+        if !policy.selected.is_empty() || policy.zap.enabled {
+            if let Some(sniff) = cfg["route"]["rules"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|r| r["action"] == "sniff")
+            {
+                sniff["timeout"] = json!("600ms");
+            }
+        }
         policy.apply(&mut cfg);
         paired = policy.zap.enabled;
         if policy.selected.is_empty() && !paired {
@@ -217,11 +231,22 @@ pub fn run(action: &str, v: &Value) -> R<Value> {
         return Ok(json!({"stopped":true}));
     }
     let mut sidecar = None;
-    if !standalone && v["xray"] == true {
-        let (xray, ports) = bridge(&mut cfg, tun)?;
+    let kernel = if v["xray"] == true {
+        Kernel::Xray
+    } else {
+        Kernel::SingBox
+    };
+    if !standalone
+        && cfg["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|out| kernel.effective(out) == Kernel::Xray)
+    {
+        let (xray, ports) = bridge_for(&mut cfg, tun, kernel)?;
         let addr = ports
             .first()
-            .ok_or("Для этого профиля выберите sing-box")?
+            .ok_or("Для этого профиля нет совместимого ядра")?
             .local_addr()
             .map_err(|_| START)?;
         drop(ports);
@@ -267,4 +292,35 @@ pub fn run(action: &str, v: &Value) -> R<Value> {
         }
     }
     Ok(json!({"stopped":true}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn extended_profiles_keep_their_own_transport_in_a_mixed_batch() {
+        let mut a = json!({"type":"vless","tag":"tunnel","server":"127.0.0.1","server_port":80,
+            "uuid":"00000000-0000-4000-8000-000000000001"});
+        let normal = a.clone();
+        a["transport"] = json!({"type":"xhttp","mode":"auto","path":"/","host":""});
+        let mut b = normal.clone();
+        b["encryption"] = json!("mlkem768x25519plus.test");
+        b["transport"] = json!({"type":"ws","path":"/ws"});
+        let entries = [
+            normal,
+            profiles::outbound(&a).unwrap(),
+            profiles::outbound(&b).unwrap(),
+        ];
+        let mut cfg = probe_config(&entries, 0, 9090, "test");
+        let (xr, listeners) = bridge_for(&mut cfg, false, Kernel::SingBox).unwrap();
+        assert_eq!(listeners.len(), 2);
+        assert_eq!(cfg["outbounds"][0]["server_port"], 80);
+        assert_eq!(xr["outbounds"][0]["streamSettings"]["network"], "xhttp");
+        assert_eq!(
+            xr["outbounds"][1]["settings"]["encryption"],
+            b["encryption"]
+        );
+        assert!(!cfg.to_string().contains("mlkem768x25519plus"));
+        assert!(!cfg.to_string().contains("xhttp"));
+    }
 }

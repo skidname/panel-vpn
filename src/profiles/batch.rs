@@ -40,6 +40,20 @@ pub fn remap(old: &[Value], new: &[Value]) -> Vec<Option<usize>> {
         .collect()
 }
 
+// Chat apps may copy an HTTPS link as Markdown. Accept it only if the
+// visible label and destination agree, so a hidden URL cannot be imported.
+fn visible_url(s: &str) -> &str {
+    if let Some((label, url)) = s
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(')'))
+        .and_then(|s| s.split_once("]("))
+    {
+        if label == url && url.starts_with("https://") {
+            return url;
+        }
+    }
+    s
+}
 fn merge_with(
     data: &Value,
     input: Option<&str>,
@@ -68,12 +82,14 @@ fn merge_with(
         if t.is_empty() || t.len() > 65536 {
             return Err(PARSE);
         }
-        if t.starts_with(['[', '{']) || !t.contains("://") {
+        let markdown = t.lines().next().is_some_and(|s| visible_url(s) != s);
+        if (!markdown && t.starts_with(['[', '{'])) || !t.contains("://") {
             (manual, skipped) = parse_body(t)?;
         } else {
             for line in t
                 .lines()
                 .map(str::trim)
+                .map(visible_url)
                 .filter(|s| !s.is_empty() && !s.starts_with('#'))
             {
                 if line.len() > 32768 {
@@ -232,6 +248,17 @@ mod tests {
     const X: &str = "vless://test@1.2.3.4:443#VPN";
     const Y: &str = "vless://test@1.2.3.5:443#VPN";
     const Z: &str = "vless://test@1.2.3.6:443#VPN";
+    #[test]
+    fn import_visible_subscription_links() {
+        let text = format!("[{A}]({A})\r\n{B}");
+        let d = merge_with(&Value::Null, Some(&text), |_| Ok(X.into())).unwrap();
+        assert_eq!(d["sources"], json!([A, B]));
+        let hidden = format!("[{A}]({B})");
+        assert!(merge_with(&Value::Null, Some(&hidden), |_| panic!(
+            "unexpected request"
+        ))
+        .is_err());
+    }
     #[test]
     fn mixed_sources_refresh_and_failure() {
         let text = format!("{A}\r\n{X}\n{B}\n{A}\n{X}");

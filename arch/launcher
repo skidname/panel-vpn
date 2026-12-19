@@ -22,6 +22,24 @@ def auth(side, challenge):
     return hashlib.sha256(f"{side}:{challenge}:{KEY}".encode()).hexdigest().encode()
 
 
+def exit_country(port):
+    # A fixed HTTPS destination via the selected loopback proxy only. Neither
+    # NO_PROXY nor a user's .curlrc may turn this into a direct connection.
+    if type(port) is not int or not 1 <= port <= 65535:
+        return b""
+    result = subprocess.run(
+        ["/usr/bin/curl", "-q", "--fail", "--silent", "--noproxy", "",
+         "--proxy", f"http://127.0.0.1:{port}", "--proto", "=https",
+         "--max-filesize", "4096", "--max-time", "6",
+         "https://www.cloudflare.com/cdn-cgi/trace"],
+        env={}, stdin=subprocess.DEVNULL, capture_output=True, timeout=8)
+    if result.returncode == 0:
+        for line in result.stdout.splitlines():
+            if len(line) == 6 and line.startswith(b"loc=") and line[4:].isalpha():
+                return line
+    return b""
+
+
 class Session(socketserver.StreamRequestHandler):
     def handle(self):
         try:
@@ -42,6 +60,8 @@ class Session(socketserver.StreamRequestHandler):
             if command == "pid":
                 path = os.readlink(f'/proc/{int(data["pid"])}/exe')
                 self.wfile.write(path.encode())
+            elif command == "exit-country":
+                self.wfile.write(exit_country(data.get("port")))
             elif command == "https":
                 result = subprocess.run([CORE, "fetch"], input=raw, capture_output=True, timeout=25)
                 if result.returncode == 0:
@@ -52,7 +72,7 @@ class Session(socketserver.StreamRequestHandler):
             return
 
     def network(self, command, raw, data):
-        if data.get("xray") and not Path("/usr/bin/xray").is_file():
+        if data.get("xray") and not Path("/usr/lib/panel-vpn/xray").is_file():
             self.wfile.write(b'{"reason":"xray"}\n')
             return
         args = [CORE, command]

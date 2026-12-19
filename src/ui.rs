@@ -551,6 +551,10 @@ impl App {
             flags.draw(c, country.tile, x, y, r.min(10.));
             return;
         }
+        if cfg!(feature = "arch-desktop") && country.is_none() {
+            crate::chrome::icon(c, crate::chrome::Icon::Globe, x, y, c.muted);
+            return;
+        }
         c.dot(x, y, r, bg);
         let label = country
             .map(|v| v.code.to_owned())
@@ -938,7 +942,7 @@ impl App {
             self.goto(0);
         }
         let p = self.items()[self.selected].clone();
-        let locate = self.countries.probe(self.selected);
+        let locate = self.countries.on_connect(self.selected);
         let kernel = self.kernel;
         let routes = self.rules.clone();
         self.busy = true;

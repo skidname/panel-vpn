@@ -29,7 +29,7 @@ def get(host):
                                     "--resolve", f"{host}:8080:192.0.2.42", f"http://{host}:8080/"])
 
 
-def test(only, app, access):
+def test(only, app, access, xray=False):
     rules = {"only":only, "selected":["openai","telegram","discord","youtube","grok",
                                      "gemini","claude","copilot"], "custom":[],
              "zapret":{"enabled":access,"discord":True,"youtube":True,"openai":True,"telegram":True}}
@@ -37,7 +37,7 @@ def test(only, app, access):
     rules["selected"].sort()
     if app:
         rules.update(selected=["/usr/bin/curl"], custom=["/usr/bin/curl"])
-    data = {"out":profile,"routes":rules,"locate":True}
+    data = {"out":profile,"routes":rules,"locate":True,"xray":xray}
     with subprocess.Popen([core,"tun"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           text=True) as p:
         try:
@@ -60,7 +60,16 @@ def test(only, app, access):
                 expected = b"tunnel" if selected == only else b"direct"
                 actual = get(host)
                 assert actual == expected, (host, only, app, access, actual, expected)
-            print(f"Reality split OK only={only} app={app} access={access}",flush=True)
+            if only and not app:
+                # A browser can finish TCP connect well before writing Host/SNI.
+                import socket
+                with socket.create_connection(("192.0.2.42",8080), timeout=5) as conn:
+                    time.sleep(.25)
+                    conn.sendall(b"GET / HTTP/1.0\r\nHost: chatgpt.com\r\n\r\n")
+                    response=http.client.HTTPResponse(conn)
+                    response.begin()
+                    assert response.read()==b"tunnel", "late hostname used default direct route"
+            print(f"Reality split OK only={only} app={app} access={access} xray={xray}",flush=True)
         finally:
             p.stdin.close()
             p.wait(timeout=10)
@@ -79,5 +88,6 @@ try:
     test(False,False,False)
     test(True,False,True)
     test(True,True,False)
+    test(True,False,False,True)
 finally:
     subprocess.run(["ip","route","replace",*old],check=True)

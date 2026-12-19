@@ -215,6 +215,15 @@ impl App {
         let detail = match active {
             Some(engine::Kernel::SingBox) => "Сейчас работает sing-box",
             Some(engine::Kernel::Xray) => "Сейчас работает Xray",
+            None if cfg!(feature = "arch-desktop")
+                && self.kernel == engine::Kernel::SingBox
+                && self
+                    .items()
+                    .get(self.selected)
+                    .is_some_and(|p| self.kernel.effective(&p["out"]) == engine::Kernel::Xray) =>
+            {
+                "Для этого сервера — Xray"
+            }
             None if self.kernel == engine::Kernel::Xray
                 && self.items().get(self.selected).is_some_and(|p| {
                     self.kernel.effective(&p["out"]) == engine::Kernel::SingBox
@@ -261,7 +270,7 @@ impl App {
         let end = h - 48.;
         c.rounded(Rect(x, y, width, 1.), 0., c.line);
         let title = if cfg!(feature = "arch-desktop") {
-            "Panel 1.7.2 β2".to_owned()
+            "Panel 1.7.2 β3".to_owned()
         } else {
             format!("Panel {}", updates::VERSION)
         };

@@ -15,6 +15,13 @@ use std::{
     time::{Duration, Instant},
 };
 include!("engine/mode.rs");
+// Compile shared route fixtures without starting the native helper.
+#[cfg(test)]
+use std::net::IpAddr;
+#[cfg(test)]
+include!("engine/config.rs");
+#[cfg(test)]
+include!("engine/family.rs");
 include!("engine/monitor.rs");
 include!("engine/xray_kernel.rs");
 
@@ -86,6 +93,17 @@ pub fn fetch(url: &str, limit: usize) -> R<String> {
         return Err("Не удалось загрузить подписку по HTTPS");
     }
     Ok(body)
+}
+pub fn exit_trace(port: u16) -> R<String> {
+    let mut loc = String::new();
+    open(&json!({"cmd":"exit-country","port":port}))?
+        .take(7)
+        .read_to_string(&mut loc)
+        .map_err(|_| FAIL)?;
+    if loc.len() != 6 || !loc.starts_with("loc=") {
+        return Err(FAIL);
+    }
+    Ok(loc)
 }
 pub fn pid_path(pid: u32) -> R<String> {
     let mut path = String::new();
@@ -170,7 +188,7 @@ impl Core {
         if info["ready"] != true {
             return Err(match info["reason"].as_str() {
                 Some("auth") => "Запустите агент polkit и подтвердите запрос",
-                Some("xray") => "Установите Xray или выберите sing-box",
+                Some("xray") => "Переустановите пакет Panel, не найден Xray",
                 Some("busy") => "Интерфейс panel0 уже используется",
                 _ if req["cmd"] == "access" => "Проверьте доступность TUN, nftables и sing-box",
                 _ => "Проверьте профиль, sing-box и доступность TUN",
@@ -246,6 +264,12 @@ impl Core {
             return Err("Выберите VPN (TUN) или локальный прокси");
         }
         let kernel = kernel.effective(&profile["out"]);
+        journal.debug().event(format_args!(
+            "s={serial} linux.start kernel={} access={} locate={}",
+            kernel.name(),
+            mode == Mode::Tun && routes.zap.enabled,
+            locate.is_some()
+        ));
         let (core, _) = Self::launch(
             json!({"cmd":if mode==Mode::Tun{"tun"}else{"local"},"routes":routes.json(),
             "xray":kernel==Kernel::Xray,"locate":locate.is_some(),"out":profile["out"]}),
@@ -267,19 +291,85 @@ impl Core {
         if let Some(hwnd) = latency_window {
             let controller = core.controller();
             let port = core.port;
-            thread::spawn(move || {
-                let latency = controller.delay();
-                journal.debug().event(format_args!(
-                    "s={serial} probe.gstatic latency_ms={latency:?}"
-                ));
-                if tx.send(Sample::Latency(serial, latency)).is_ok() {
-                    crate::wake_window(hwnd);
-                    if let Some(probe) = locate.filter(|_| latency.is_some()) {
-                        probe.check(port);
+            if let Some(probe) = locate {
+                let log = journal.clone();
+                thread::spawn(move || {
+                    let verified = probe.check(port);
+                    log.debug()
+                        .event(format_args!("s={serial} exit.country verified={verified}"));
+                    if verified {
+                        crate::wake_window(hwnd);
                     }
+                });
+            }
+            let alive = core.alive.clone();
+            thread::spawn(move || {
+                // Initial route installation can race the first probe. Retry a
+                // failed connection once and stop immediately on disconnect.
+                for attempt in 1..=2 {
+                    if !alive.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let latency = controller.delay();
+                    journal.debug().event(format_args!(
+                        "s={serial} probe.https attempt={attempt} latency_ms={latency:?}"
+                    ));
+                    if !alive.load(Ordering::Acquire)
+                        || tx.send(Sample::Latency(serial, latency)).is_err()
+                    {
+                        break;
+                    }
+                    crate::wake_window(hwnd);
+                    if latency.is_some() || attempt == 2 {
+                        break;
+                    }
+                    thread::sleep(Duration::from_secs(3));
                 }
             });
         }
         Ok(core)
+    }
+}
+
+#[cfg(test)]
+mod arch_tests {
+    use super::*;
+    #[test]
+    fn unavailable_google_retries_on_same_outbound() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let controller = Controller {
+            port: listener.local_addr().unwrap().port(),
+            token: "test".into(),
+        };
+        let test = thread::spawn(move || {
+            for tag in ["tunnel", "probe2"] {
+                for (target, status, body) in [
+                    (CHECK_URL, "503 Service Unavailable", "{}"),
+                    ("https%3A%2F%2F1.1.1.1%2F", "200 OK", r#"{"delay":73}"#),
+                ] {
+                    let mut stream = listener.accept().unwrap().0;
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let mut lines = BufReader::new(&stream).lines();
+                    assert_eq!(
+                        lines.next().unwrap().unwrap(),
+                        format!("GET /proxies/{tag}/delay?timeout=5000&url={target} HTTP/1.0")
+                    );
+                    assert!(lines
+                        .by_ref()
+                        .map(Result::unwrap)
+                        .take_while(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .iter()
+                        .any(|s| s == "Authorization: Bearer test"));
+                    let response=format!("HTTP/1.0 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len());
+                    stream.write_all(response.as_bytes()).unwrap();
+                }
+            }
+        });
+        assert_eq!(controller.delay(), Some(73));
+        assert_eq!(controller.check_profile(2), Some(73));
+        test.join().unwrap();
     }
 }

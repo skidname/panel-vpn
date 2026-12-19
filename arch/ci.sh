@@ -10,6 +10,7 @@ runuser -u builder -- rustup toolchain install stable --profile minimal --target
 runuser -u builder -- rustup default stable
 runuser -u builder -- bash -c 'cd arch && makepkg --noconfirm --cleanbuild'
 pacman -U --noconfirm arch/panel-vpn-*.pkg.tar.zst
+runuser -u builder -- python arch/geo_test.py
 runuser -u builder -- python arch/network_test.py local
 python arch/network_test.py tun
 python arch/split_test.py

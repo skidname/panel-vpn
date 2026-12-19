@@ -5,7 +5,7 @@ fn remote(o: &Value, dns: &Value, tun: bool, tag: &str) -> R<Value> {
     match proto {
         "vless" => {
             settings["id"] = o["uuid"].clone();
-            settings["encryption"] = json!("none");
+            settings["encryption"] = json!(o["encryption"].as_str().unwrap_or("none"));
             if let Some(flow) = o.get("flow") {
                 settings["flow"] = flow.clone();
             }
@@ -31,6 +31,9 @@ fn remote(o: &Value, dns: &Value, tun: bool, tag: &str) -> R<Value> {
     let t = &o["transport"];
     let mut stream = json!({"network":t["type"].as_str().unwrap_or("raw")});
     match t["type"].as_str() {
+        Some("xhttp") => {
+            stream["xhttpSettings"] = json!({"host":t["host"],"path":t["path"],"mode":t["mode"]})
+        }
         Some("ws") => {
             stream["wsSettings"] =
                 json!({"path":t["path"],"host":t["headers"]["Host"].as_str().unwrap_or_default()});
@@ -90,6 +93,12 @@ fn remote(o: &Value, dns: &Value, tun: bool, tag: &str) -> R<Value> {
             .ok_or(IFACE)?;
         settings["address"] = json!(ip);
         stream["sockopt"] = json!({"interface":name});
+        // With strict_route, SO_BINDTODEVICE alone is recaptured by the
+        // Linux TUN. Only the sidecar's VPN connection gets the output mark.
+        #[cfg(target_os = "linux")]
+        {
+            stream["sockopt"]["mark"] = json!(TUN_OUTPUT_MARK);
+        }
     }
     Ok(json!({"tag":tag,"protocol":proto,"settings":settings,"streamSettings":stream}))
 }
@@ -108,7 +117,11 @@ fn id() -> R<String> {
         &s[20..]
     ))
 }
+#[cfg(windows)]
 fn bridge(cfg: &mut Value, tun: bool) -> R<(Value, Vec<TcpListener>)> {
+    bridge_for(cfg, tun, Kernel::Xray)
+}
+fn bridge_for(cfg: &mut Value, tun: bool, kernel: Kernel) -> R<(Value, Vec<TcpListener>)> {
     let mut reserved = Vec::new();
     let mut inbound = Vec::new();
     let mut outbound = Vec::new();
@@ -121,9 +134,7 @@ fn bridge(cfg: &mut Value, tun: bool) -> R<(Value, Vec<TcpListener>)> {
         .enumerate()
     {
         let tag = o["tag"].as_str().unwrap_or("");
-        if !(tag == "tunnel" || tag.starts_with("probe"))
-            || Kernel::Xray.effective(o) != Kernel::Xray
-        {
+        if !(tag == "tunnel" || tag.starts_with("probe")) || kernel.effective(o) != Kernel::Xray {
             continue;
         }
         let socket = listen()?;

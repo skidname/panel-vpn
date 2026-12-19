@@ -175,6 +175,11 @@ pub(crate) fn get_https(u: &Url, limit: usize) -> R<String> {
 }
 
 // A location check must never fall back to the system proxy or a direct request.
+#[cfg(feature = "arch-desktop")]
+pub(crate) fn exit_trace(port: u16) -> R<String> {
+    crate::engine::exit_trace(port)
+}
+#[cfg(not(feature = "arch-desktop"))]
 pub(crate) fn exit_trace(port: u16) -> R<String> {
     let url = Url::parse("https://www.cloudflare.com/cdn-cgi/trace").map_err(|_| HTTP)?;
     https(&url, 4096, Some(port))
@@ -279,6 +284,7 @@ fn https(u: &Url, limit: usize, tunnel: Option<u16>) -> R<String> {
         String::from_utf8(data).map_err(|_| PARSE)
     }
 }
+const EXTENDED_VLESS: bool = cfg!(feature = "arch-desktop");
 include!("profiles/parse.rs");
 mod batch;
 pub use batch::{has_subscriptions, merge, remap};
@@ -326,6 +332,25 @@ mod tests {
         }
         let local = r"D:\Мои файлы\Профили";
         assert_eq!(storage_path(local), Some(PathBuf::from(local)));
+    }
+    #[cfg(feature = "arch-desktop")]
+    #[test]
+    #[ignore = "read a downloaded subscription from stdin without storing credentials"]
+    fn check_arch_body() {
+        use std::io::Read;
+        let mut data = Zeroizing::new(String::new());
+        std::io::stdin().read_to_string(&mut data).unwrap();
+        let (profiles, skipped) = parse_body(&data).unwrap();
+        let usable = profiles
+            .iter()
+            .filter(|p| json_profile(&p["out"], 0).is_some_and(|r| r["out"] == p["out"]))
+            .count();
+        eprintln!(
+            "parsed={} compatible={} skipped={skipped}",
+            profiles.len(),
+            usable
+        );
+        assert!(usable > 0);
     }
     #[test]
     fn country_metadata_stays_out_of_core_config() {
