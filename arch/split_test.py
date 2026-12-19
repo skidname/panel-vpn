@@ -1,0 +1,71 @@
+"""Exercise split routes through a real external Reality peer, not loopback."""
+import http.client
+import json
+import os
+import select
+import socket
+import subprocess
+import time
+import urllib.parse
+
+peer = os.environ["PANEL_CI_PEER"]
+core = "/usr/lib/panel-vpn/panel-core"
+assert os.geteuid() == 0 and not os.path.exists("/sys/class/net/panel0")
+for _ in range(40):
+    try:
+        conn = http.client.HTTPConnection(peer, 8080, timeout=2)
+        conn.request("GET", "/profile")
+        profile = json.load(conn.getresponse())
+        conn.close()
+        break
+    except OSError:
+        time.sleep(1)
+else:
+    raise RuntimeError("no test peer")
+assert profile["server"] == peer and profile["type"] == "vless"
+
+
+def get(host):
+    return subprocess.check_output(["curl", "-q", "--noproxy", "*", "-fsS", "--max-time", "7",
+                                    "--resolve", f"{host}:8080:{peer}", f"http://{host}:8080/"])
+
+
+def test(only, app, access):
+    rules = {"only":only, "selected":["openai","telegram","discord","youtube","grok",
+                                     "gemini","claude","copilot"], "custom":[],
+             "zapret":{"enabled":access,"discord":True,"youtube":True,"openai":True,"telegram":True}}
+    if app:
+        rules.update(selected=["/usr/bin/curl"], custom=["/usr/bin/curl"])
+    data = {"out":profile,"routes":rules,"locate":True}
+    with subprocess.Popen([core,"tun"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          text=True) as p:
+        try:
+            p.stdin.write(json.dumps(data)+"\n")
+            p.stdin.flush()
+            assert select.select([p.stdout],[],[],16)[0]
+            info = json.loads(p.stdout.readline())
+            assert info.get("ready"), info.get("error")
+            # Exercise the actual authenticated controller API used by the desktop.
+            conn = http.client.HTTPConnection("127.0.0.1",info["ctrl"],timeout=8)
+            url = urllib.parse.quote(f"http://{peer}:8080/",safe="")
+            conn.request("GET",f"/proxies/tunnel/delay?timeout=5000&url={url}",
+                         headers={"Authorization":"Bearer "+info["token"]})
+            r=conn.getresponse()
+            assert r.status==200 and json.load(r)["delay"]>0, r.status
+            conn.close()
+            for host, selected in [("chatgpt.com",True), ("www.youtube.com",not access),
+                                   ("example.org",app)]:
+                expected = b"tunnel" if selected == only else b"direct"
+                actual = get(host)
+                assert actual == expected, (host, only, app, access, actual, expected)
+            print(f"Reality split OK only={only} app={app} access={access}",flush=True)
+        finally:
+            p.stdin.close()
+            p.wait(timeout=10)
+    assert not os.path.exists("/sys/class/net/panel0")
+
+
+test(True,False,False)
+test(False,False,False)
+test(True,False,True)
+test(True,True,False)
