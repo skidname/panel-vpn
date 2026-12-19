@@ -3,6 +3,9 @@ import http.client
 import json
 import os
 import select
+import shutil
+import sys
+import tempfile
 import subprocess
 import time
 import urllib.parse
@@ -27,6 +30,35 @@ assert profile["server"] == peer and profile["type"] == "vless"
 def get(host):
     return subprocess.check_output(["curl", "-q", "--noproxy", "*", "-fsS", "--max-time", "7",
                                     "--resolve", f"{host}:8080:192.0.2.42", f"http://{host}:8080/"])
+
+
+# Simulate a native app reaching the numeric voice endpoint supplied by its
+# gateway. No DNS, Host or SNI hint is available on these packets.
+def voice(selected):
+    program = """
+import socket, struct, sys
+dst = ("192.0.2.42", 50123)
+for connected in (False, True):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(4)
+        sock.bind(("0.0.0.0", 0))
+        if connected:
+            sock.connect(dst)
+        for packet in [struct.pack("!HHI", 1, 70, 42) + bytes(66), b"media" * 60]:
+            if connected:
+                sock.send(packet)
+            else:
+                sock.sendto(packet, dst)
+            data, addr = sock.recvfrom(2048)
+            assert addr == dst and data.endswith(packet), (addr, len(data))
+            print(data[:-len(packet)].decode(), flush=True)
+"""
+    with tempfile.TemporaryDirectory() as d:
+        for name, via in [("Discord", selected), ("other-game", False)]:
+            exe = shutil.copy2(sys.executable, os.path.join(d, name))
+            paths = subprocess.check_output([exe, "-c", program], text=True, timeout=18).splitlines()
+            print("UDP voice", name, paths, flush=True)
+            assert paths == ["tunnel" if via else "direct"] * 4, (name, via, paths)
 
 
 def test(only, app, access, xray=False):
@@ -60,6 +92,8 @@ def test(only, app, access, xray=False):
                 expected = b"tunnel" if selected == only else b"direct"
                 actual = get(host)
                 assert actual == expected, (host, only, app, access, actual, expected)
+            if only and not access:
+                voice(not app)
             if only and not app:
                 # A browser can finish TCP connect well before writing Host/SNI.
                 import socket

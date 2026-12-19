@@ -1,5 +1,5 @@
 """Disposable VLESS/Reality fixture on a separate Docker network interface.
-No published ports or real profiles. The only possible target is our HTTP echo.
+No published ports or real profiles. Only local HTTP and UDP echo services are reachable.
 """
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -37,7 +37,21 @@ config = {"inbounds":[{"type":"vless","listen":ip,"listen_port":9443,
            "outbounds":[{"type":"direct","tag":"echo"}],
            "route":{"rules":[{"network":"tcp","port":8080,"action":"route","outbound":"echo",
                                 "override_address":"127.0.0.1","override_port":8081},
+                              {"network":"udp","port":50123,"action":"route","outbound":"echo",
+                               "override_address":"127.0.0.1","override_port":50124},
                               {"action":"reject"}]}}
+
+
+def udp_echo(sock, label):
+    while True:
+        packet, addr = sock.recvfrom(2048)
+        sock.sendto(label + packet, addr)
+
+
+for host, port, label in [("192.0.2.42", 50123, b"direct"), ("127.0.0.1", 50124, b"tunnel")]:
+    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp.bind((host, port))
+    threading.Thread(target=udp_echo, args=(udp, label), daemon=True).start()
 
 
 class Echo(BaseHTTPRequestHandler):
