@@ -4,6 +4,8 @@ import json
 import os
 import select
 import shutil
+import socket
+import struct
 import sys
 import tempfile
 import subprocess
@@ -54,17 +56,36 @@ for connected in (False, True):
             print(data[:-len(packet)].decode(), flush=True)
 """
     with tempfile.TemporaryDirectory() as d:
-        for name, via in [("Discord", selected), ("other-game", False)]:
+        for name, via in [("discord", selected), ("Discord", selected), ("discord-ptb", selected),
+                          ("other-game", False)]:
             exe = shutil.copy2(sys.executable, os.path.join(d, name))
             paths = subprocess.check_output([exe, "-c", program], text=True, timeout=18).splitlines()
             print("UDP voice", name, paths, flush=True)
             assert paths == ["tunnel" if via else "direct"] * 4, (name, via, paths)
 
 
+def voice_dns():
+    # The peer rejects Cloudflare. The only possible successful answer is
+    # from our secondary DoH endpoint through the VLESS tunnel.
+    question = b"\x03weu\x07discord\x05media\0\0\1\0\1"
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(5)
+        start = time.monotonic()
+        sock.sendto(struct.pack("!6H", 42, 256, 1, 0, 0, 0) + question, ("192.0.2.53", 53))
+        answer, addr = sock.recvfrom(1024)
+        assert addr == ("192.0.2.53", 53) and answer[:2] == b"\0*"
+        assert answer[3] & 15 == 0 and socket.inet_aton("192.0.2.42") in answer, answer
+        print("Discord DoH fallback OK", round(time.monotonic() - start, 2), flush=True)
+
+
 def test(only, app, access, xray=False):
     rules = {"only":only, "selected":["openai","telegram","discord","youtube","grok",
                                      "gemini","claude","copilot"], "custom":[],
              "zapret":{"enabled":access,"discord":True,"youtube":True,"openai":True,"telegram":True}}
+    if only and not access:
+        rules.update(selected=["chrome", "firefox", "discord", "telegram", "openai",
+                               "claude", "gemini", "youtube", "x"])
+        rules["zapret"].update(discord=False, youtube=False)
     # The desktop serializes its selected IDs from a BTreeSet.
     rules["selected"].sort()
     if app:
@@ -96,13 +117,14 @@ def test(only, app, access, xray=False):
                 voice(not app)
             if only and not app:
                 # A browser can finish TCP connect well before writing Host/SNI.
-                import socket
                 with socket.create_connection(("192.0.2.42",8080), timeout=5) as conn:
                     time.sleep(.25)
                     conn.sendall(b"GET / HTTP/1.0\r\nHost: chatgpt.com\r\n\r\n")
                     response=http.client.HTTPResponse(conn)
                     response.begin()
                     assert response.read()==b"tunnel", "late hostname used default direct route"
+            if only and not app and not access:
+                voice_dns()
             print(f"Reality split OK only={only} app={app} access={access} xray={xray}",flush=True)
         finally:
             p.stdin.close()
@@ -115,6 +137,15 @@ def test(only, app, access, xray=False):
 assert os.path.exists("/.dockerenv")
 old = subprocess.check_output(["ip","-4","route","show","default"], text=True).strip().split()
 assert old[:2] == ["default","via"]
+conn = http.client.HTTPConnection(peer, 8080, timeout=3)
+conn.request("GET", "/dns-cert")
+cert = conn.getresponse().read()
+conn.close()
+assert cert.startswith(b"-----BEGIN CERTIFICATE-----")
+# Disposable Docker network only. No certificates are shipped in the package.
+leaf = "/etc/ssl/certs/panel-test-leaf.pem"
+with open(leaf, "xb") as f:
+    f.write(cert)
 try:
     subprocess.run(["ip","route","replace","default","via",peer],check=True)
     assert get("chatgpt.com") == b"direct"
@@ -124,4 +155,5 @@ try:
     test(True,True,False)
     test(True,False,False,True)
 finally:
+    os.unlink(leaf)
     subprocess.run(["ip","route","replace",*old],check=True)

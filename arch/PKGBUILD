@@ -1,6 +1,6 @@
 # Build from a checkout of the Panel repository (cd arch && makepkg -si).
 pkgname=panel-vpn
-pkgver=1.7.2beta3
+pkgver=1.7.2beta4
 pkgrel=1
 pkgdesc="Panel VPN desktop client for Wayland and X11"
 arch=('x86_64')

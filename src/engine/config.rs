@@ -12,12 +12,18 @@ pub fn config(out: &Value, mode: Mode, port: u16, ctrl: u16, token: &str) -> Val
             {"port":53,"action":"hijack-dns"},
             {"port":[80,443,8080,8443],"action":"sniff","sniffer":["tls","http","quic"],"timeout":"100ms"}
         ]);
-        // Both DoH connections use numeric endpoints and the profile outbound.
-        // Never bootstrap a fallback through Windows DNS while TUN owns port 53.
+        // Use numeric DoH endpoints through the profile, including retries.
+        // On Arch a route failure to Cloudflare can affect both of its IPs.
+        // Consult the independent resolver only after the primary failed.
+        let (backup_ip, backup_name) = if cfg!(target_os = "linux") {
+            ("8.8.8.8", "dns.google")
+        } else {
+            ("1.0.0.1", "cloudflare-dns.com")
+        };
         v["dns"]["servers"].as_array_mut().unwrap().extend([
             json!({"type":"https","tag":"remote","server":"1.1.1.1","detour":"tunnel"}),
-            json!({"type":"https","tag":"backup","server":"1.0.0.1","detour":"tunnel",
-                   "tls":{"server_name":"cloudflare-dns.com"}}),
+            json!({"type":"https","tag":"backup","server":backup_ip,"detour":"tunnel",
+                   "tls":{"server_name":backup_name}}),
         ]);
         v["dns"]["final"] = json!("remote");
         // Some VLESS exits accept the IPv6 connection but close it before TLS.

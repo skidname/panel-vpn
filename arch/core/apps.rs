@@ -13,6 +13,9 @@ fn custom_key(raw: &str) -> R<String> {
 fn app_patterns(item: &Entry, patterns: &mut Vec<String>) {
     let names = match item.id {
         "chrome" => "chrome chromium google-chrome google-chrome-stable chromium-browser",
+        // Match the native executable (including the release channels), never
+        // all Electron clients. Voice packets often carry only a numeric IP.
+        "discord" => "discord DiscordCanary DiscordPTB DiscordDevelopment discord-canary discord-ptb discord-development vesktop vesktop-bin",
         "telegram" => "Telegram telegram-desktop",
         "yandex" => "yandex_browser yandex-browser yandex-browser-stable",
         "edge" => "msedge microsoft-edge microsoft-edge-stable",
