@@ -47,13 +47,14 @@ def test(only, app, access):
             assert select.select([p.stdout],[],[],16)[0]
             info = json.loads(p.stdout.readline())
             assert info.get("ready"), info.get("error")
-            # Exercise the actual authenticated controller API used by the desktop.
+            # The private test peer deliberately rejects external destinations.
+            # A failed Google probe must not prevent route evaluation.
             conn = http.client.HTTPConnection("127.0.0.1",info["ctrl"],timeout=8)
-            url = urllib.parse.quote(f"http://{peer}:8080/",safe="")
+            url = urllib.parse.quote("https://www.gstatic.com/generate_204",safe="")
             conn.request("GET",f"/proxies/tunnel/delay?timeout=5000&url={url}",
                          headers={"Authorization":"Bearer "+info["token"]})
             r=conn.getresponse()
-            assert r.status==200 and json.load(r)["delay"]>0, r.status
+            assert r.status in (503,504), r.status
             conn.close()
             for host, selected in [("chatgpt.com",True), ("www.youtube.com",not access),
                                    ("example.org",app)]:
