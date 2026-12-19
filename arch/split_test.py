@@ -34,6 +34,8 @@ def test(only, app, access):
     rules = {"only":only, "selected":["openai","telegram","discord","youtube","grok",
                                      "gemini","claude","copilot"], "custom":[],
              "zapret":{"enabled":access,"discord":True,"youtube":True,"openai":True,"telegram":True}}
+    # The desktop serializes its selected IDs from a BTreeSet.
+    rules["selected"].sort()
     if app:
         rules.update(selected=["/usr/bin/curl"], custom=["/usr/bin/curl"])
     data = {"out":profile,"routes":rules,"locate":True}
