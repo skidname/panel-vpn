@@ -29,8 +29,8 @@ jobs:
             fi
           done
           # Isolated endpoint outside the TUN namespace. No host ports are published.
-          docker run -d --name panel-peer -v "$PWD/arch/ci_peer.py:/peer.py:ro" archlinux:base-devel \
-            bash -ec 'pacman -Syu --noconfirm --needed sing-box python openssl >/dev/null && exec python /peer.py'
+          docker run -d --cap-add NET_ADMIN --name panel-peer -v "$PWD/arch/ci_peer.py:/peer.py:ro" archlinux:base-devel \
+            bash -ec 'pacman -Syu --noconfirm --needed sing-box python openssl iproute2 >/dev/null && ip address add 192.0.2.42/32 dev lo && exec python /peer.py'
           trap 'docker logs --tail 12 panel-peer; docker rm -f panel-peer' EXIT
           peer=$(docker inspect -f '{{.NetworkSettings.Networks.bridge.IPAddress}}' panel-peer)
           docker run --rm -e PANEL_CI_PEER="$peer" --cap-add NET_ADMIN --device /dev/net/tun "${devices[@]}" \

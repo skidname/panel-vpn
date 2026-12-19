@@ -68,4 +68,4 @@ with subprocess.Popen(["sing-box","run","-c","stdin"], stdin=subprocess.PIPE, te
     peer.stdin.close()
     time.sleep(.4)
     assert peer.poll() is None
-    ThreadingHTTPServer((ip,8080), Echo).serve_forever()
+    ThreadingHTTPServer(("0.0.0.0",8080), Echo).serve_forever()

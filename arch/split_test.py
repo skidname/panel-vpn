@@ -3,7 +3,6 @@ import http.client
 import json
 import os
 import select
-import socket
 import subprocess
 import time
 import urllib.parse
@@ -27,7 +26,7 @@ assert profile["server"] == peer and profile["type"] == "vless"
 
 def get(host):
     return subprocess.check_output(["curl", "-q", "--noproxy", "*", "-fsS", "--max-time", "7",
-                                    "--resolve", f"{host}:8080:{peer}", f"http://{host}:8080/"])
+                                    "--resolve", f"{host}:8080:192.0.2.42", f"http://{host}:8080/"])
 
 
 def test(only, app, access):
@@ -68,7 +67,17 @@ def test(only, app, access):
     assert not os.path.exists("/sys/class/net/panel0")
 
 
-test(True,False,False)
-test(False,False,False)
-test(True,False,True)
-test(True,True,False)
+# sing-box intentionally leaves the attached Ethernet subnet alone. Use a
+# TEST-NET destination on the other side of a gateway, in this CI namespace only.
+assert os.path.exists("/.dockerenv")
+old = subprocess.check_output(["ip","-4","route","show","default"], text=True).strip().split()
+assert old[:2] == ["default","via"]
+try:
+    subprocess.run(["ip","route","replace","default","via",peer],check=True)
+    assert get("chatgpt.com") == b"direct"
+    test(True,False,False)
+    test(False,False,False)
+    test(True,False,True)
+    test(True,True,False)
+finally:
+    subprocess.run(["ip","route","replace",*old],check=True)
