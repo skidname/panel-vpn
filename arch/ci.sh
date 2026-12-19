@@ -1,6 +1,6 @@
 #!/bin/bash
 set -euo pipefail
-pacman -Syu --noconfirm --needed rustup mingw-w64-gcc wine xorg-xwayland hyprland weston dbus mesa seatd xorg-server-xvfb xorg-xauth xdotool imagemagick curl polkit nftables iproute2 sing-box ttf-dejavu python
+pacman -Syu --noconfirm --needed rustup mingw-w64-gcc wine xorg-xwayland hyprland weston dbus mesa seatd xorg-server-xvfb xorg-xauth xdotool xclip imagemagick curl polkit nftables iproute2 sing-box ttf-dejavu python
 sing-box version
 useradd -m builder
 cd /home/builder
@@ -17,7 +17,7 @@ python arch/network_test.py tun
 python arch/split_test.py
 test "$geo" = 0
 trap 'cp -f page-*.png /output/ 2>/dev/null || true' EXIT
-runuser -u builder -- xvfb-run -a -s '-screen 0 1366x850x24' bash arch/gui_test.sh
+runuser -u builder -- xvfb-run -a -s '-screen 0 1366x850x24' python arch/geo_test.py --desktop
 # Exercise XWayland independently of the compositor's DRM driver.
 runuser -u builder -- dbus-run-session -- bash arch/xwayland_test.sh
 if compgen -G "/dev/dri/card*" >/dev/null; then

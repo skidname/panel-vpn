@@ -36,6 +36,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import ssl
 import tempfile
+import sys
+import base64
 
 
 class Subscription(BaseHTTPRequestHandler):
@@ -45,12 +47,18 @@ class Subscription(BaseHTTPRequestHandler):
     def do_GET(self):
         body=b""
         print("Fixture received",self.path, "has cookie:", "Cookie" in self.headers,flush=True)
-        if self.path == "/downgrade":
+        if self.path.startswith("/desktop") and self.headers.get("Cookie") == "session=fixture":
+            self.send_response(200)
+            self.send_header("Content-Type","text/html; charset=utf-8")
+            body=base64.b64encode("\n".join(
+                f"vless://00000000-0000-4000-8000-{i:012d}@192.0.2.{i}:443?type=tcp&security=tls#Test-{i:02d}"
+                for i in range(1,24)).encode())
+        elif self.path == "/downgrade":
             self.send_response(307)
             self.send_header("Location","http://127.0.0.1:1/")
         elif self.headers.get("Cookie") != "session=fixture":
             self.send_response(307)
-            self.send_header("Location","/subscription")
+            self.send_header("Location",self.path)
             self.send_header("Set-Cookie","session=fixture; Secure; HttpOnly; Path=/")
         else:
             self.send_response(200)
@@ -82,5 +90,9 @@ with tempfile.TemporaryDirectory() as d:
                 assert p.returncode==0 and json.loads(p.stdout).startswith("vless://"),(p.returncode,p.stdout,p.stderr)
             else:
                 assert p.returncode!=0
+        if "--desktop" in sys.argv:
+            link=f"https://127.0.0.1:{httpd.server_port}/desktop/0123456789abcdef"
+            subprocess.run(["bash","arch/gui_test.sh"],check=True,
+                           env=dict(os.environ,CURL_CA_BUNDLE=cert,PANEL_TEST_URL=link))
         httpd.shutdown()
 print("HTTPS subscription cookie redirect and downgrade rejection OK")
