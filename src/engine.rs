@@ -785,6 +785,12 @@ mod tests {
         reply(&primary, b'e', None);
         reply(&backup, b'e', Some(0));
         receive(b'e', 0, 1);
+        // The resolver can legitimately return NOERROR with no AAAA records.
+        // There is no matching INFO address line in this case.
+        send(b'g', 28);
+        reply(&primary, b'g', None);
+        reply(&backup, b'g', Some(0));
+        receive(b'g', 0, 0);
         assert!(core.controller().use_ipv4());
         send(b'f', 28);
         receive(b'f', 0, 0);
@@ -797,6 +803,7 @@ mod tests {
                 if rows
                     .iter()
                     .any(|r| r.host == "e.example" && !r.error && r.status == "Адрес получен")
+                    && rows.iter().any(|r| r.host == "g.example" && !r.error && r.status == "DNS ответил")
                 {
                     log.debug().stop().unwrap();
                     let file = crate::profiles::dir().join("Logs/Panel-debug.log");

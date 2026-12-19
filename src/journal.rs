@@ -11,12 +11,24 @@ use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 const CAPACITY: usize = 500;
 const MAX_LINE: u64 = 8192;
 const DNS_WINDOW: Duration = Duration::from_secs(10);
+const DNS_RETRY: Duration = Duration::from_secs(5);
+
+// A sing-box response summary contains the original name and RCODE but no
+// query type. Only use it when the connection has one unambiguous question.
+struct DnsQuery {
+    at: Instant,
+    name: String,
+    kind: &'static str,
+    failure: Option<u64>,
+    backup: bool,
+}
 
 #[derive(Clone, Debug)]
 struct DnsFault {
     session: u64,
     question: &'static str,
     at: Instant,
+    terminal: bool,
 }
 
 pub(crate) fn question_type(text: &str) -> Option<&'static str> {
@@ -25,6 +37,17 @@ pub(crate) fn question_type(text: &str) -> Option<&'static str> {
     ]
     .into_iter()
     .find(|&q| q == text.trim_end_matches(':'))
+}
+
+fn dns_question(s: &str) -> Option<(String, &'static str)> {
+    let mut fields = s.split_whitespace();
+    let name = host(fields.next()?)?;
+    let kind = if fields.next() == Some("IN") {
+        fields.next().and_then(question_type)
+    } else {
+        None
+    };
+    Some((name, kind.unwrap_or("")))
 }
 
 #[derive(Clone, Debug)]
@@ -53,6 +76,7 @@ impl Entry {
 struct History {
     revision: u64,
     rows: VecDeque<Entry>,
+    queries: HashMap<(u64, u32), DnsQuery>,
 }
 
 #[derive(Default, Clone)]
@@ -134,6 +158,11 @@ pub(crate) fn cause(message: &str) -> (&'static str, &'static str) {
         (
             "Тайм-аут",
             "Время ожидания ответа истекло. Повторите попытку или выберите другой сервер.",
+        )
+    } else if has(&["dns:"]) && has(&["context canceled", "context cancelled"]) {
+        (
+            "Запрос отменён",
+            "Запрос DNS отменён до получения ответа. Это возможно при переподключении или закрытии приложения.",
         )
     } else if has(&["refused", "отверг", "отказано в подключении"]) {
         (
@@ -266,6 +295,138 @@ impl History {
             .find(|row| row.connection == Some(key) && row.dns.is_none())
     }
 
+    fn start_query(&mut self, key: (u64, u32), name: String, kind: &'static str) {
+        if self.queries.len() >= CAPACITY {
+            self.expire_queries();
+            if self.queries.len() >= CAPACITY && !self.queries.contains_key(&key) {
+                return;
+            }
+        }
+        // Overlapping questions on one socket cannot be distinguished by
+        // RCODE alone. Fall back to the typed resource records in that case.
+        let overlap = self
+            .queries
+            .get(&key)
+            .is_some_and(|q| q.at.elapsed() < DNS_RETRY);
+        let old = self.queries.insert(
+            key,
+            DnsQuery {
+                at: Instant::now(),
+                name,
+                kind: if overlap { "" } else { kind },
+                failure: None,
+                backup: false,
+            },
+        );
+        if old.is_some_and(|q| q.backup && q.failure.is_some()) {
+            self.revision += 1;
+        }
+    }
+
+    fn expire_queries(&mut self) {
+        self.queries.retain(|_, q| {
+            let valid = q.at.elapsed() < DNS_RETRY;
+            if !valid && q.backup && q.failure.is_some() {
+                self.revision += 1;
+            }
+            valid
+        });
+    }
+
+    fn dns_response(&mut self, key: (u64, u32), name: &str, code: &str) {
+        let Some(q) = self.queries.get(&key) else {
+            return;
+        };
+        if q.kind.is_empty() || !q.name.eq_ignore_ascii_case(name.trim_end_matches('.')) {
+            return;
+        }
+        // A primary SERVFAIL may still be followed by a backup query.
+        if !q.backup && !matches!(code, "NOERROR" | "NXDOMAIN") {
+            return;
+        }
+        if q.backup
+            && q.failure.is_none()
+            && q.at.elapsed() < DNS_RETRY
+            && !matches!(code, "NOERROR" | "NXDOMAIN")
+        {
+            // Neither SERVFAIL nor REFUSED needs to produce an ERROR line.
+            // A final protocol error must still be visible to the user.
+            let (query_name, kind) = (q.name.clone(), q.kind);
+            let row = self.dns_failure(key.0, Some(key), query_name, kind);
+            row.error = true;
+            row.status = "Ошибка DNS";
+            row.detail = "Основной и резервный DNS не смогли выполнить запрос.";
+            return;
+        }
+        let q = self.queries.remove(&key).unwrap();
+        let Some(id) = q.failure else { return };
+        self.revision += 1;
+        if !q.backup || q.at.elapsed() >= DNS_RETRY {
+            return;
+        }
+        let Some(row) = self.rows.iter_mut().find(|row| row.id == id) else {
+            return;
+        };
+        if let Some(d) = row.dns.as_mut() {
+            d.terminal = code != "NOERROR";
+        }
+        match code {
+            "NOERROR" => {
+                // A CNAME points to a different owner. NODATA is also a
+                // valid response, but neither proves the site was reached.
+                row.status = "DNS ответил";
+                row.detail = "Резервный DNS ответил без ошибки. Ответ может содержать другое имя или не содержать записей этого типа.";
+                row.error = false;
+            }
+            "NXDOMAIN" => (row.status, row.detail) = cause("NXDOMAIN"),
+            _ => {
+                row.status = "Ошибка DNS";
+                row.detail = "Основной DNS не смог выполнить запрос. Резервный DNS вернул ошибку.";
+            }
+        }
+    }
+
+    fn dns_failure(
+        &mut self,
+        serial: u64,
+        key: Option<(u64, u32)>,
+        name: String,
+        question: &'static str,
+    ) -> &mut Entry {
+        let query = key.filter(|k| {
+            self.queries.get(k).is_some_and(|q| {
+                !question.is_empty()
+                    && q.kind == question
+                    && q.name == name
+                    && q.at.elapsed() < DNS_RETRY
+            })
+        });
+        let backup = query.filter(|k| self.queries[k].backup);
+        let retry = backup.and_then(|k| self.queries.remove(&k)?.failure);
+        // Primary and fallback failures belong to one user request.
+        if let Some(i) = retry.and_then(|id| self.rows.iter().position(|row| row.id == id)) {
+            self.rows[i].dns.as_mut().unwrap().terminal = true;
+            return &mut self.rows[i];
+        }
+        self.add(key, name, None, "DNS");
+        let row = self.rows.front_mut().unwrap();
+        if let Some(q) = query.and_then(|k| self.queries.get_mut(&k)) {
+            q.failure = Some(row.id);
+        }
+        row.family = match question {
+            "A" => "IPv4",
+            "AAAA" => "IPv6",
+            _ => "",
+        };
+        row.dns = Some(DnsFault {
+            session: serial,
+            question,
+            at: Instant::now(),
+            terminal: backup.is_some(),
+        });
+        row
+    }
+
     // Several questions can be multiplexed over one UDP connection. A later
     // answer for another name or address family must not clear a timeout.
     fn answered(&mut self, key: (u64, u32), question: &str, name: &str) {
@@ -276,11 +437,11 @@ impl History {
         }) else {
             return;
         };
-        if row.error
+        if (row.error || row.status == "DNS ответил")
             && row
                 .dns
                 .as_ref()
-                .is_some_and(|d| d.at.elapsed() < Duration::from_secs(5))
+                .is_some_and(|d| !d.terminal && d.at.elapsed() < DNS_RETRY)
         {
             row.status = "Адрес получен";
             row.detail="После ошибки DNS получен ответ на повторный запрос. Доступность сайта проверяет приложение.";
@@ -294,9 +455,20 @@ impl History {
     fn display_rows(&self) -> Vec<Entry> {
         let mut result: Vec<Entry> = Vec::with_capacity(self.rows.len());
         let mut groups = HashMap::<_, (Instant, usize)>::new();
-        for row in &self.rows {
+        for original in &self.rows {
+            let mut row = original.clone();
             if let Some(d) = &row.dns {
-                let key = (d.session, row.host.as_str(), d.question, row.status);
+                if row.error
+                    && row
+                        .connection
+                        .and_then(|k| self.queries.get(&k))
+                        .is_some_and(|q| q.backup && q.failure == Some(row.id))
+                {
+                    row.status = "Повтор DNS";
+                    row.detail = "Panel повторяет запрос через резервный DNS.";
+                    row.error = false;
+                }
+                let key = (d.session, original.host.as_str(), d.question, row.status);
                 if let Some(&(last, index)) = groups.get(&key) {
                     if last.saturating_duration_since(d.at) < DNS_WINDOW {
                         result[index].repeats += 1;
@@ -305,7 +477,7 @@ impl History {
                 }
                 groups.insert(key, (d.at, result.len()));
             }
-            result.push(row.clone());
+            result.push(row);
         }
         result
     }
@@ -316,7 +488,8 @@ impl Journal {
         &self.1
     }
     pub fn snapshot(&self, revision: &mut u64) -> Option<Vec<Entry>> {
-        let log = self.0.lock().unwrap();
+        let mut log = self.0.lock().unwrap();
+        log.expire_queries();
         if *revision == log.revision {
             return None;
         }
@@ -326,6 +499,7 @@ impl Journal {
     pub fn clear(&self) {
         let mut log = self.0.lock().unwrap();
         log.rows.clear();
+        log.queries.clear();
         log.revision += 1;
     }
     pub fn error(&self, message: &'static str) {
@@ -372,8 +546,11 @@ impl Journal {
                 "connection to ",
                 "sniffed",
                 "download finished",
+                "dns: exchange ",
+                "dns: match[",
                 "dns: exchanged ",
                 "dns: cached ",
+                "dns: optimistic ",
                 "ERROR",
                 "FATAL",
                 "WARN",
@@ -403,14 +580,37 @@ impl Journal {
         let id = key.map(|(_, id)| id);
         trace.core(serial, id, msg, level);
         if !error && !level.starts_with("WARN") {
-            if let Some(answer) = msg
+            if let Some(query) = msg.strip_prefix("dns: exchange ") {
+                if let (Some(key), Some((name, kind))) = (key, dns_question(query)) {
+                    self.0.lock().unwrap().start_query(key, name, kind);
+                }
+            } else if msg.starts_with("dns: match[") && msg.contains("=> route(backup") {
+                if let Some(key) = key {
+                    let mut log = self.0.lock().unwrap();
+                    if let Some(q) = log.queries.get_mut(&key) {
+                        q.backup = true;
+                        if q.failure.is_some() {
+                            log.revision += 1;
+                        }
+                    }
+                }
+            } else if let Some(answer) = msg
                 .strip_prefix("dns: exchanged ")
                 .or_else(|| msg.strip_prefix("dns: cached "))
+                .or_else(|| msg.strip_prefix("dns: optimistic "))
             {
                 let mut words = answer.split_whitespace();
-                if let (Some(key), Some(kind), Some(name)) =
-                    (key, words.next().and_then(question_type), words.next())
+                let (Some(key), Some(first), Some(name)) = (key, words.next(), words.next()) else {
+                    return;
+                };
+                if level.starts_with("DEBUG")
+                    && matches!(
+                        name,
+                        "NOERROR" | "NXDOMAIN" | "SERVFAIL" | "REFUSED" | "NOTIMP" | "FORMERR"
+                    )
                 {
+                    self.0.lock().unwrap().dns_response(key, first, name);
+                } else if let Some(kind) = question_type(first) {
                     if matches!(kind, "A" | "AAAA") && name.ends_with('.') {
                         if trace.enabled() {
                             trace.event(format_args!(
@@ -506,29 +706,11 @@ impl Journal {
         }
         let (status, detail) = cause(msg);
         let mut log = self.0.lock().unwrap();
-        let dns = msg.strip_prefix("dns: exchange failed for ").and_then(|s| {
-            let mut fields = s.split_whitespace();
-            let name = host(fields.next()?)?;
-            let kind = if fields.next() == Some("IN") {
-                fields.next().and_then(question_type)
-            } else {
-                None
-            };
-            Some((name, kind.unwrap_or("")))
-        });
+        let dns = msg
+            .strip_prefix("dns: exchange failed for ")
+            .and_then(dns_question);
         let row = if let Some((name, question)) = dns {
-            let row = log.add(key, name, None, "DNS");
-            row.family = match question {
-                "A" => "IPv4",
-                "AAAA" => "IPv6",
-                _ => "",
-            };
-            row.dns = Some(DnsFault {
-                session: serial,
-                question,
-                at: Instant::now(),
-            });
-            row
+            log.dns_failure(serial, key, name, question)
         } else if let Some(row) = log.find(key) {
             row
         } else if let Some((name, port)) = msg
@@ -551,7 +733,9 @@ impl Journal {
         row.status = status;
         row.detail = if status == "Сеть недоступна" && row.family == "IPv6" {
             "Для этого адреса нет маршрута IPv6. Проверьте доступность IPv4 и выбранный маршрут приложения."
-        } else { detail };
+        } else {
+            detail
+        };
         row.error = true;
         log.revision += 1;
     }
@@ -656,6 +840,127 @@ mod tests {
         log.0.lock().unwrap().rows[0].dns.as_mut().unwrap().at -= DNS_WINDOW;
         failure(1, 9, "example.org", "A");
         assert_eq!(log.snapshot(&mut 0).unwrap().len(), 2);
+    }
+
+    fn pending(log: &Journal, id: u32, kind: &str) {
+        let input = format!("DEBUG[0000] [{id} 0ms] dns: exchange weu.discord.media. IN {kind}\n\
+            ERROR[0002] [{id} 1.50s] dns: exchange failed for weu.discord.media. IN {kind}: context deadline exceeded\n\
+            DEBUG[0002] [{id} 1.50s] dns: match[7] => route(backup,timeout=2.5s)\n");
+        log.read(9, input.as_bytes());
+    }
+
+    #[test]
+    fn backup_accepts_cname_and_nodata_without_claiming_an_ip() {
+        let log = Journal::default();
+        pending(&log, 10, "A");
+        pending(&log, 11, "AAAA");
+        let mut rev = 0;
+        let rows = log.snapshot(&mut rev).unwrap();
+        assert!(rows.iter().all(|r| !r.error && r.status == "Повтор DNS"));
+        log.line(
+            9,
+            "DEBUG[0002] [10 1.53s] dns: exchanged weu.discord.media NOERROR 60",
+        );
+        log.line(9, "INFO[0002] [10 1.53s] dns: exchanged CNAME weu.discord.media. 60 IN CNAME voice.example.");
+        log.line(
+            9,
+            "INFO[0002] [10 1.53s] dns: exchanged A voice.example. 60 IN A 192.0.2.42",
+        );
+        let rows = log.snapshot(&mut rev).unwrap();
+        assert_eq!(rows[1].status, "DNS ответил");
+        assert_eq!(rows[0].status, "Повтор DNS");
+        log.line(
+            9,
+            "DEBUG[0002] [11 1.53s] dns: cached weu.discord.media NOERROR 60",
+        );
+        let rows = log.snapshot(&mut rev).unwrap();
+        assert!(rows.iter().all(|r| !r.error && r.status == "DNS ответил"));
+    }
+
+    #[test]
+    fn failed_and_missing_retries_stay_visible() {
+        let log = Journal::default();
+        pending(&log, 10, "A");
+        pending(&log, 11, "AAAA");
+        log.line(9, "ERROR[0004] [10 4s] dns: exchange failed for weu.discord.media. IN A: context deadline exceeded");
+        log.line(
+            9,
+            "DEBUG[0004] [10 4s] dns: exchanged weu.discord.media NOERROR 30",
+        );
+        log.line(
+            9,
+            "INFO[0004] [10 4s] dns: exchanged A weu.discord.media. 30 IN A 192.0.2.42",
+        );
+        log.line(
+            8,
+            "DEBUG[0004] [11 4s] dns: exchanged weu.discord.media NOERROR 30",
+        );
+        log.line(
+            9,
+            "DEBUG[0004] [11 4s] dns: exchanged steam.example NOERROR 30",
+        );
+        let mut rev = 0;
+        let rows = log.snapshot(&mut rev).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows[1].error && rows[1].repeats == 1);
+        assert_eq!(rows[0].status, "Повтор DNS");
+        log.0.lock().unwrap().queries.get_mut(&(9, 11)).unwrap().at -= DNS_RETRY;
+        let rows = log.snapshot(&mut rev).unwrap();
+        assert!(rows.iter().all(|r| r.error && r.status == "Тайм-аут DNS"));
+        pending(&log, 12, "A");
+        log.line(
+            9,
+            "DEBUG[0005] [12 2s] dns: exchanged weu.discord.media NXDOMAIN 45",
+        );
+        let rows = log.snapshot(&mut rev).unwrap();
+        assert!(rows[0].error && rows[0].status == "Домен не найден");
+        log.clear();
+        assert!(log.0.lock().unwrap().queries.is_empty());
+    }
+
+    #[test]
+    fn dns_server_errors_are_visible_even_without_a_transport_failure() {
+        let log = Journal::default();
+        log.line(
+            1,
+            "DEBUG[0000] [32 0ms] dns: exchange cmp2-fra1.steamserver.net. IN A",
+        );
+        log.line(
+            1,
+            "DEBUG[0000] [32 2ms] dns: exchanged cmp2-fra1.steamserver.net SERVFAIL 0",
+        );
+        log.line(
+            1,
+            "DEBUG[0000] [32 2ms] dns: match[4] => route(backup,timeout=2.5s)",
+        );
+        log.line(
+            1,
+            "DEBUG[0000] [32 8ms] dns: exchanged cmp2-fra1.steamserver.net REFUSED 0",
+        );
+        let rows = log.snapshot(&mut 0).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].error && rows[0].status == "Ошибка DNS");
+        assert_eq!(rows[0].question(), "A");
+    }
+
+    #[test]
+    fn ambiguous_dns_response_cannot_clear_a_different_question() {
+        let log = Journal::default();
+        pending(&log, 10, "AAAA");
+        log.line(
+            9,
+            "DEBUG[0002] [10 2s] dns: exchange weu.discord.media. IN A",
+        );
+        log.line(
+            9,
+            "DEBUG[0002] [10 2s] dns: exchanged weu.discord.media NOERROR 30",
+        );
+        log.line(
+            9,
+            "INFO[0002] [10 2s] dns: exchanged A weu.discord.media. 30 IN A 192.0.2.42",
+        );
+        let rows = log.snapshot(&mut 0).unwrap();
+        assert!(rows[0].error && rows[0].question() == "AAAA");
     }
 
     #[test]
