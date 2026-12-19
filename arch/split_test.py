@@ -57,7 +57,7 @@ for connected in (False, True):
 """
     with tempfile.TemporaryDirectory() as d:
         for name, via in [("discord", selected), ("Discord", selected), ("discord-ptb", selected),
-                          ("other-game", False)]:
+                          ("vesktop", selected), ("other-game", False)]:
             exe = shutil.copy2(sys.executable, os.path.join(d, name))
             paths = subprocess.check_output([exe, "-c", program], text=True, timeout=18).splitlines()
             print("UDP voice", name, paths, flush=True)
@@ -65,7 +65,7 @@ for connected in (False, True):
 
 
 def voice_dns():
-    # The peer rejects Cloudflare. The only possible successful answer is
+    # The primary stays silent. The only possible successful answer is
     # from our secondary DoH endpoint through the VLESS tunnel.
     question = b"\x03weu\x07discord\x05media\0\0\1\0\1"
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
@@ -75,7 +75,11 @@ def voice_dns():
         answer, addr = sock.recvfrom(1024)
         assert addr == ("192.0.2.53", 53) and answer[:2] == b"\0*"
         assert answer[3] & 15 == 0 and socket.inet_aton("192.0.2.42") in answer, answer
-        print("Discord DoH fallback OK", round(time.monotonic() - start, 2), flush=True)
+        elapsed = time.monotonic() - start
+        # The primary is allowed 1500 ms. Fail on accidental parallel queries
+        # or on waiting for the silent TCP server to close the connection.
+        assert 1.35 < elapsed < 5, elapsed
+        print("Discord DoH fallback after timeout OK", round(elapsed, 2), flush=True)
 
 
 def test(only, app, access, xray=False):

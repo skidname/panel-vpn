@@ -5,6 +5,7 @@ import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import secrets
 import socket
+import socketserver
 import ssl
 import struct
 import subprocess
@@ -49,6 +50,9 @@ config = {"inbounds":[{"type":"vless","listen":ip,"listen_port":9443,
                                 "override_address":"127.0.0.1","override_port":8081},
                               {"network":"udp","port":50123,"action":"route","outbound":"echo",
                                "override_address":"127.0.0.1","override_port":50124},
+                              {"network":"tcp","ip_cidr":"1.1.1.1/32","port":443,
+                               "action":"route","outbound":"echo","override_address":"127.0.0.1",
+                               "override_port":8054},
                               {"network":"tcp","ip_cidr":"8.8.8.8/32","port":443,
                                "action":"route","outbound":"echo","override_address":"127.0.0.1",
                                "override_port":8053},
@@ -86,6 +90,18 @@ class Echo(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     do_HEAD = do_GET
+
+
+class SilentPrimary(socketserver.BaseRequestHandler):
+    def handle(self):
+        # Accept the first TLS record, but never answer during the DNS timeout.
+        self.request.settimeout(6)
+        if self.request.recv(4096):
+            time.sleep(6)
+
+
+primary = socketserver.ThreadingTCPServer(("127.0.0.1", 8054), SilentPrimary)
+threading.Thread(target=primary.serve_forever, daemon=True).start()
 
 
 class DNS(BaseHTTPRequestHandler):
