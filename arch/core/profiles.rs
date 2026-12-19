@@ -56,7 +56,7 @@ fn get_https(url: &Url, limit: usize) -> R<String> {
             "--max-redirs",
             "4",
             "--cookie",
-            "",
+            "/dev/null",
             "--max-filesize",
             &limit.to_string(),
             "--connect-timeout",

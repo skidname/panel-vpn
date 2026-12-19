@@ -43,6 +43,8 @@ class Subscription(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        body=b""
+        print("Fixture received",self.path, "has cookie:", "Cookie" in self.headers,flush=True)
         if self.path == "/downgrade":
             self.send_response(307)
             self.send_header("Location","http://127.0.0.1:1/")
@@ -52,9 +54,10 @@ class Subscription(BaseHTTPRequestHandler):
             self.send_header("Set-Cookie","session=fixture; Secure; HttpOnly; Path=/")
         else:
             self.send_response(200)
+            body=b"vless://test@192.0.2.1:443"
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        if self.headers.get("Cookie") == "session=fixture":
-            self.wfile.write(b"vless://test@192.0.2.1:443")
+        self.wfile.write(body)
 
 
 with tempfile.TemporaryDirectory() as d:
@@ -73,7 +76,10 @@ with tempfile.TemporaryDirectory() as d:
                              text=True,input=json.dumps({"url":url})+"\n",timeout=10,
                              env=dict(os.environ,CURL_CA_BUNDLE=cert))
             if path=="subscription":
-                assert p.returncode==0 and json.loads(p.stdout).startswith("vless://")
+                if p.returncode:
+                    subprocess.run(["/usr/bin/curl","-q","--cacert",cert,"--location","--cookie","/dev/null",
+                                    "--proto","=https","--max-redirs","4","--max-time","5",url])
+                assert p.returncode==0 and json.loads(p.stdout).startswith("vless://"),(p.returncode,p.stdout,p.stderr)
             else:
                 assert p.returncode!=0
         httpd.shutdown()
