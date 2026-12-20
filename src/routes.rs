@@ -438,6 +438,32 @@ mod tests {
     }
 
     #[test]
+    fn discord_voice_follows_the_client_even_without_a_hostname() {
+        // The desktop client opens its voice UDP sockets in a separate process.
+        // A saved Discord selection must cover it before sniffing or fallback.
+        for (only, zapret, expected) in [
+            (true, None, "tunnel"),
+            (false, None, "direct"),
+            (true, Some(true), "direct"),
+            (false, Some(false), "tunnel"),
+        ] {
+            let mut routes = Rules::from_json(&json!({"only":only,"selected":["discord"]}));
+            if let Some(direct) = zapret {
+                routes.zap.enabled = true;
+                routes.zap.selected[0] = direct;
+            }
+            let mut cfg = base(Mode::Tun);
+            routes.apply(&mut cfg);
+            let rule = &cfg["route"]["rules"][1];
+            assert_eq!(rule["outbound"], expected);
+            let apps = rule["process_path_regex"].as_array().unwrap();
+            for name in [r"(?i)\\Discord\.exe$", r"(?i)\\discord_media\.exe$"] {
+                assert!(apps.contains(&json!(name)), "missing {name} in {rule}");
+            }
+        }
+    }
+
+    #[test]
     fn only_and_except_preserve_dns_and_other_modes() {
         let mut routes = Rules::default();
         for mode in [Mode::Tun, Mode::Proxy, Mode::Local] {

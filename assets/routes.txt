@@ -9,7 +9,7 @@ edge|0|Microsoft Edge|msedge.exe|||
 brave|0|Brave|brave.exe|||
 vivaldi|0|Vivaldi|vivaldi.exe|||
 librewolf|0|LibreWolf|librewolf.exe||116797|ffffff
-discord|1|Discord|Discord.exe DiscordCanary.exe DiscordPTB.exe|discord.com discordapp.com discord.gg discord.media discordapp.net discordcdn.com discordstatus.com discord.co dis.gd|5865f2|ffffff
+discord|1|Discord|Discord.exe DiscordCanary.exe DiscordPTB.exe discord_media.exe|discord.com discordapp.com discord.gg discord.media discordapp.net discordcdn.com discordstatus.com discord.co dis.gd|5865f2|ffffff
 telegram|1|Telegram|Telegram.exe|telegram.org telegram.me telegram.dog t.me tdesktop.com telegram-cdn.org telesco.pe|28a8e9|ffffff
 whatsapp|1|WhatsApp|WhatsApp.exe|whatsapp.com whatsapp.net wa.me|20c968|ffffff
 signal|1|Signal|Signal.exe|signal.org signal.art signal.me signal.group|3976f6|ffffff
